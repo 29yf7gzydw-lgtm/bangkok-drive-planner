@@ -1,0 +1,205 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bangkok Drive Planner</title>
+  <link
+    rel="stylesheet"
+    href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+    integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
+    crossorigin=""
+  >
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Trip planner and results">
+      <header class="app-header">
+        <h1>Bangkok Drive Planner</h1>
+        <p class="subtitle">Estimate drive time, congestion, best departure hour, and road incidents.</p>
+      </header>
+
+      <!-- A. Trip form -->
+      <section class="card form-card" aria-label="Trip inputs">
+        <form id="trip-form" autocomplete="off">
+          <div class="place-block" data-field="from">
+            <div class="place-label-row">
+              <label for="from-input" class="field-label">From</label>
+              <button type="button" id="geo-btn" class="text-btn">Use my location</button>
+            </div>
+            <div class="place-input-row">
+              <input
+                type="text"
+                id="from-input"
+                class="text-input"
+                placeholder="Search place or road, or pick ⭐ / 📍"
+                aria-label="From location"
+              >
+              <button type="button" class="icon-btn" id="from-search-btn" title="Search place" aria-label="Search From place">🔍</button>
+              <button type="button" class="icon-btn" id="from-saved-btn" title="Saved places" aria-label="Saved From places" aria-expanded="false">⭐</button>
+              <button type="button" class="icon-btn" id="from-pick-btn" title="Pick on map" aria-label="Pick From on map" aria-pressed="false">📍</button>
+            </div>
+            <div class="save-bar hidden" id="from-save-bar">
+              <button type="button" class="text-btn save-trigger" data-field="from">☆ Save as…</button>
+              <div class="save-inline hidden" id="from-save-inline">
+                <input type="text" class="text-input compact-input" id="from-save-name" placeholder="Name this place">
+                <button type="button" class="btn-secondary compact-btn" id="from-save-confirm">Save</button>
+                <button type="button" class="btn-ghost compact-btn" id="from-save-cancel">Cancel</button>
+              </div>
+            </div>
+            <div class="dropdown hidden" id="from-dropdown" role="listbox" aria-label="From suggestions"></div>
+            <div class="field-msg hidden" id="from-msg" role="status"></div>
+          </div>
+
+          <div class="swap-row">
+            <button type="button" id="swap-btn" class="swap-btn" title="Swap From and To" aria-label="Swap From and To">⇅</button>
+          </div>
+
+          <div class="place-block" data-field="to">
+            <div class="place-label-row">
+              <label for="to-input" class="field-label">To</label>
+            </div>
+            <div class="place-input-row">
+              <input
+                type="text"
+                id="to-input"
+                class="text-input"
+                placeholder="Search destination, or pick ⭐ / 📍"
+                aria-label="To location"
+              >
+              <button type="button" class="icon-btn" id="to-search-btn" title="Search place" aria-label="Search To place">🔍</button>
+              <button type="button" class="icon-btn" id="to-saved-btn" title="Saved places" aria-label="Saved To places" aria-expanded="false">⭐</button>
+              <button type="button" class="icon-btn" id="to-pick-btn" title="Pick on map" aria-label="Pick To on map" aria-pressed="false">📍</button>
+            </div>
+            <div class="save-bar hidden" id="to-save-bar">
+              <button type="button" class="text-btn save-trigger" data-field="to">☆ Save as…</button>
+              <div class="save-inline hidden" id="to-save-inline">
+                <input type="text" class="text-input compact-input" id="to-save-name" placeholder="Name this place">
+                <button type="button" class="btn-secondary compact-btn" id="to-save-confirm">Save</button>
+                <button type="button" class="btn-ghost compact-btn" id="to-save-cancel">Cancel</button>
+              </div>
+            </div>
+            <div class="dropdown hidden" id="to-dropdown" role="listbox" aria-label="To suggestions"></div>
+            <div class="field-msg hidden" id="to-msg" role="status"></div>
+          </div>
+
+          <div class="when-block">
+            <div class="when-top-row">
+              <div class="segmented" role="group" aria-label="Departure or arrival mode">
+                <button type="button" class="seg-btn active" data-mode="leave" aria-pressed="true">Leave at</button>
+                <button type="button" class="seg-btn" data-mode="arrive" aria-pressed="false">Arrive by</button>
+              </div>
+              <div class="time-row">
+                <input type="time" id="time-input" class="time-input" step="60" aria-label="Time (Bangkok)">
+                <button type="button" id="now-btn" class="now-btn active" title="Use current Bangkok time (refreshes every 60 s)" aria-pressed="true">Now</button>
+              </div>
+            </div>
+            <div class="day-chips" id="day-chips" role="group" aria-label="Day of week"></div>
+          </div>
+
+          <div class="form-error hidden" id="form-error" role="alert"></div>
+
+          <button type="submit" id="plan-btn" class="btn-primary">Plan drive</button>
+        </form>
+      </section>
+
+      <!-- B. Answer card -->
+      <section class="card answer-card hidden" id="answer-section" aria-live="polite">
+        <div class="answer-top">
+          <div class="answer-time" id="answer-time"></div>
+          <span class="band-chip" id="answer-band"></span>
+        </div>
+        <p class="answer-verdict" id="answer-verdict"></p>
+        <p class="answer-osrm" id="answer-osrm"></p>
+        <div class="avoid-list hidden" id="answer-avoid"></div>
+        <p class="basis-line" id="answer-basis"></p>
+      </section>
+
+      <!-- B2. Go now or wait? -->
+      <section class="card wait-card hidden" id="wait-section" aria-live="polite" aria-label="Go now or wait">
+        <h2 class="section-title" id="wait-title">Go now or wait?</h2>
+        <p class="wait-verdict" id="wait-verdict"></p>
+        <p class="wait-mixed-note hidden" id="wait-mixed-note"></p>
+        <div class="wait-pills" id="wait-pills" role="group" aria-label="Departure time options"></div>
+        <div class="table-scroll">
+          <table class="data-table wait-table" id="wait-table" aria-label="Departure options comparison"></table>
+        </div>
+        <p class="basis-line" id="wait-basis"></p>
+      </section>
+
+      <!-- C. Route options -->
+      <section class="card routes-section hidden" id="routes-section" aria-label="Route options">
+        <h2 class="section-title">Route options</h2>
+        <p class="section-note">iTIC speed is city-wide, so routes differ only by distance and active incidents.</p>
+        <div class="route-cards" id="route-cards"></div>
+      </section>
+
+      <!-- D. Best time to leave -->
+      <section class="card curve-section hidden" id="curve-section" aria-label="Best time to leave">
+        <h2 class="section-title" id="curve-title">Best time to leave</h2>
+        <p class="curve-summary" id="curve-summary"></p>
+        <div class="chart-wrap" id="curve-chart"></div>
+        <div class="table-scroll">
+          <table class="data-table curve-table" id="curve-table" aria-label="Predicted minutes by departure hour"></table>
+        </div>
+        <p class="basis-line" id="curve-basis"></p>
+      </section>
+
+      <!-- E. Week at a glance -->
+      <section class="card heatmap-section" id="heatmap-section" aria-label="Week at a glance">
+        <h2 class="section-title">Week at a glance (km/h)</h2>
+        <p class="section-note">
+          City-wide mean speed by weekday and hour. Click any cell to plan for that day and hour.
+          <span class="crunch-note">Sat 11:00–16:00: Saturday midday crunch (13.8–15.0 km/h).</span>
+        </p>
+        <div class="band-legend" aria-label="Congestion bands">
+          <span class="legend-item"><span class="swatch band-light"></span>Light ≥25</span>
+          <span class="legend-item"><span class="swatch band-moderate"></span>Moderate 18–25</span>
+          <span class="legend-item"><span class="swatch band-heavy"></span>Heavy 12–18</span>
+          <span class="legend-item"><span class="swatch band-severe"></span>Severe &lt;12</span>
+        </div>
+        <div class="table-scroll">
+          <table class="heatmap-table" id="heatmap-table" aria-label="iTIC October 2026 mean speeds (km/h) by day and hour"></table>
+        </div>
+      </section>
+
+      <!-- G. Footer -->
+      <footer class="app-footer">
+        <div class="footer-sources">
+          Sources:
+          <a href="https://iticfoundation.org" target="_blank" rel="noopener noreferrer">iTIC Foundation</a> ·
+          <a href="https://event.longdo.com/feed/json" target="_blank" rel="noopener noreferrer">Longdo events feed</a> ·
+          <a href="https://project-osrm.org" target="_blank" rel="noopener noreferrer">OSRM</a> ·
+          <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap / Nominatim</a>
+        </div>
+        <p class="basis-line" id="footer-basis"></p>
+        <p class="footer-meta">Data window 05:00–23:00 (Asia/Bangkok, UTC+7)</p>
+      </footer>
+    </aside>
+
+    <!-- F. Map -->
+    <main class="map-pane" aria-label="Bangkok route and incident map">
+      <div class="map-toolbar">
+        <div class="incident-status" id="incident-status" role="status">Loading Bangkok incidents…</div>
+        <a
+          class="live-map-btn"
+          href="https://traffic.longdo.com"
+          target="_blank"
+          rel="noopener noreferrer"
+        >Live traffic map ↗</a>
+      </div>
+      <div class="pick-banner hidden" id="pick-banner" role="status"></div>
+      <div id="map" class="map-canvas"></div>
+    </main>
+  </div>
+
+  <script
+    src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+    integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
+    crossorigin=""
+  ></script>
+  <script src="core.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

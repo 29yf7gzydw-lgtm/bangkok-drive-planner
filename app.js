@@ -1,0 +1,1784 @@
+/* Bangkok Drive Planner — UI, Leaflet Map, Nominatim / OSRM / Longdo Fetches */
+(function () {
+  'use strict';
+
+  const BKK = window.BKK;
+  if (!BKK) {
+    throw new Error('core.js must be loaded before app.js');
+  }
+
+  const STORAGE_KEY = 'bkkdp.places';
+  const NOMINATIM_BKK_URL =
+    'https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=th&viewbox=100.30,14.10,100.95,13.45&bounded=1&limit=5&q=';
+  const NOMINATIM_TH_URL =
+    'https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=th&limit=5&q=';
+  const OSRM_BASE = 'https://router.project-osrm.org/route/v1/driving/';
+  const LONGDO_EVENTS_URL = 'https://event.longdo.com/feed/json';
+  const ROUTE_INCIDENT_RADIUS_M = 300;
+
+  const INCIDENT_TYPES = {
+    accident: { label: 'Accident', code: '!', cls: 'inc-accident' },
+    flood: { label: 'Flood', code: '~', cls: 'inc-flood' },
+    diversion: { label: 'Diversion', code: 'D', cls: 'inc-diversion' },
+    roadclosed: { label: 'Road closed', code: 'X', cls: 'inc-roadclosed' },
+    carbreakdown: { label: 'Breakdown', code: 'B', cls: 'inc-other' },
+    other: { label: 'Incident', code: 'i', cls: 'inc-other' },
+  };
+
+  // App state
+  const state = {
+    from: null, // { name, lat, lon, preset? }
+    to: null,
+    mode: 'leave', // 'leave' | 'arrive'
+    day: 'Mon',
+    time: '08:00',
+    isNowTime: true,
+    pickMode: null, // null | 'from' | 'to'
+    hasPlanned: false,
+    routeCache: new Map(), // key -> OSRM routes array
+    currentRoutes: [], // enriched & ranked routes
+    selectedRouteIndex: 0,
+    incidents: [],
+    incidentsUpdatedAt: null,
+    incidentsError: null,
+    lastNominatimAt: 0,
+  };
+
+  // DOM refs
+  const els = {
+    form: document.getElementById('trip-form'),
+    fromInput: document.getElementById('from-input'),
+    toInput: document.getElementById('to-input'),
+    fromSearchBtn: document.getElementById('from-search-btn'),
+    toSearchBtn: document.getElementById('to-search-btn'),
+    fromSavedBtn: document.getElementById('from-saved-btn'),
+    toSavedBtn: document.getElementById('to-saved-btn'),
+    fromPickBtn: document.getElementById('from-pick-btn'),
+    toPickBtn: document.getElementById('to-pick-btn'),
+    fromDropdown: document.getElementById('from-dropdown'),
+    toDropdown: document.getElementById('to-dropdown'),
+    fromMsg: document.getElementById('from-msg'),
+    toMsg: document.getElementById('to-msg'),
+    fromSaveBar: document.getElementById('from-save-bar'),
+    toSaveBar: document.getElementById('to-save-bar'),
+    fromSaveInline: document.getElementById('from-save-inline'),
+    toSaveInline: document.getElementById('to-save-inline'),
+    fromSaveName: document.getElementById('from-save-name'),
+    toSaveName: document.getElementById('to-save-name'),
+    fromSaveConfirm: document.getElementById('from-save-confirm'),
+    toSaveConfirm: document.getElementById('to-save-confirm'),
+    fromSaveCancel: document.getElementById('from-save-cancel'),
+    toSaveCancel: document.getElementById('to-save-cancel'),
+    geoBtn: document.getElementById('geo-btn'),
+    swapBtn: document.getElementById('swap-btn'),
+    modeBtns: document.querySelectorAll('.seg-btn'),
+    timeInput: document.getElementById('time-input'),
+    nowBtn: document.getElementById('now-btn'),
+    dayChips: document.getElementById('day-chips'),
+    formError: document.getElementById('form-error'),
+    planBtn: document.getElementById('plan-btn'),
+
+    answerSection: document.getElementById('answer-section'),
+    answerTime: document.getElementById('answer-time'),
+    answerBand: document.getElementById('answer-band'),
+    answerVerdict: document.getElementById('answer-verdict'),
+    answerOsrm: document.getElementById('answer-osrm'),
+    answerAvoid: document.getElementById('answer-avoid'),
+    answerBasis: document.getElementById('answer-basis'),
+
+    waitSection: document.getElementById('wait-section'),
+    waitTitle: document.getElementById('wait-title'),
+    waitVerdict: document.getElementById('wait-verdict'),
+    waitMixedNote: document.getElementById('wait-mixed-note'),
+    waitPills: document.getElementById('wait-pills'),
+    waitTable: document.getElementById('wait-table'),
+    waitBasis: document.getElementById('wait-basis'),
+
+    routesSection: document.getElementById('routes-section'),
+    routeCards: document.getElementById('route-cards'),
+
+    curveSection: document.getElementById('curve-section'),
+    curveTitle: document.getElementById('curve-title'),
+    curveSummary: document.getElementById('curve-summary'),
+    curveChart: document.getElementById('curve-chart'),
+    curveTable: document.getElementById('curve-table'),
+    curveBasis: document.getElementById('curve-basis'),
+
+    heatmapSection: document.getElementById('heatmap-section'),
+    heatmapTable: document.getElementById('heatmap-table'),
+    footerBasis: document.getElementById('footer-basis'),
+
+    incidentStatus: document.getElementById('incident-status'),
+    pickBanner: document.getElementById('pick-banner'),
+  };
+
+  // Leaflet map objects
+  let map = null;
+  let fromMarker = null;
+  let toMarker = null;
+  let routeLayers = [];
+  let incidentLayer = null;
+
+  // ---------- Helpers ----------
+
+  function escapeHtml(str) {
+    return String(str == null ? '' : str)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function pad2(n) {
+    return String(n).padStart(2, '0');
+  }
+
+  function fmtHHMM(partsOrDate, roundToMinute) {
+    if (partsOrDate instanceof Date) {
+      return BKK.formatBangkokHHMM(partsOrDate, Boolean(roundToMinute));
+    }
+    return pad2(partsOrDate.hour) + ':' + pad2(partsOrDate.minute);
+  }
+
+  function formatDuration(mins) {
+    const total = Math.max(1, Math.round(mins));
+    if (total < 60) return total + ' min';
+    const h = Math.floor(total / 60);
+    const m = total % 60;
+    return m > 0 ? h + ' h ' + m + ' min' : h + ' h';
+  }
+
+  function fmtKm(km) {
+    return km >= 10 ? String(Math.round(km)) : km.toFixed(1);
+  }
+
+  function parseTimeInput(str) {
+    const m = String(str || '').match(/^(\d{1,2}):(\d{2})$/);
+    if (!m) return { hour: 8, minute: 0 };
+    return {
+      hour: Math.max(0, Math.min(23, parseInt(m[1], 10))),
+      minute: Math.max(0, Math.min(59, parseInt(m[2], 10))),
+    };
+  }
+
+  function formatUntil(stopStr) {
+    const d = BKK.parseBangkokTimestamp(stopStr);
+    if (!d) return '';
+    const p = BKK.bangkokParts(d);
+    const nowP = BKK.bangkokParts(new Date());
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    if (p.year === nowP.year && p.month === nowP.month && p.day === nowP.day) {
+      return 'until ' + pad2(p.hour) + ':' + pad2(p.minute);
+    }
+    return 'until ' + p.day + ' ' + months[p.month - 1];
+  }
+
+  function incidentMeta(inc) {
+    const key = String(inc.icon || '').toLowerCase();
+    return INCIDENT_TYPES[key] || INCIDENT_TYPES.other;
+  }
+
+  function routeCacheKey(from, to) {
+    return (
+      from.lat.toFixed(5) + ',' + from.lon.toFixed(5) + '->' +
+      to.lat.toFixed(5) + ',' + to.lon.toFixed(5)
+    );
+  }
+
+  // ---------- Saved Places (localStorage) ----------
+
+  function loadUserPlaces() {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter(
+        (p) => p && typeof p.name === 'string' && Number.isFinite(p.lat) && Number.isFinite(p.lon)
+      );
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveUserPlaces(list) {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
+    } catch (_) {
+      // Ignore storage quota / private mode errors
+    }
+  }
+
+  function getAllSavedPlaces() {
+    return BKK.PRESETS.concat(loadUserPlaces());
+  }
+
+  function isAlreadySaved(place) {
+    if (!place) return true;
+    const all = getAllSavedPlaces();
+    return all.some(
+      (p) =>
+        Math.abs(p.lat - place.lat) < 1e-5 &&
+        Math.abs(p.lon - place.lon) < 1e-5 &&
+        p.name === place.name
+    );
+  }
+
+  // ---------- Field Helpers ----------
+
+  function fieldEls(field) {
+    if (field === 'from') {
+      return {
+        input: els.fromInput,
+        dropdown: els.fromDropdown,
+        msg: els.fromMsg,
+        savedBtn: els.fromSavedBtn,
+        pickBtn: els.fromPickBtn,
+        saveBar: els.fromSaveBar,
+        saveInline: els.fromSaveInline,
+        saveName: els.fromSaveName,
+      };
+    }
+    return {
+      input: els.toInput,
+      dropdown: els.toDropdown,
+      msg: els.toMsg,
+      savedBtn: els.toSavedBtn,
+      pickBtn: els.toPickBtn,
+      saveBar: els.toSaveBar,
+      saveInline: els.toSaveInline,
+      saveName: els.toSaveName,
+    };
+  }
+
+  function setFieldMsg(field, text, isError) {
+    const f = fieldEls(field);
+    if (!text) {
+      f.msg.textContent = '';
+      f.msg.classList.add('hidden');
+      f.msg.classList.remove('is-error');
+    } else {
+      f.msg.textContent = text;
+      f.msg.classList.remove('hidden');
+      f.msg.classList.toggle('is-error', Boolean(isError));
+    }
+  }
+
+  function closeDropdowns() {
+    els.fromDropdown.classList.add('hidden');
+    els.toDropdown.classList.add('hidden');
+    els.fromSavedBtn.setAttribute('aria-expanded', 'false');
+    els.toSavedBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function showFormError(msg, retryFn) {
+    els.formError.innerHTML = '';
+    if (!msg) {
+      els.formError.classList.add('hidden');
+      return;
+    }
+    const span = document.createElement('span');
+    span.textContent = msg;
+    els.formError.appendChild(span);
+    if (typeof retryFn === 'function') {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-secondary compact-btn';
+      btn.textContent = 'Retry';
+      btn.addEventListener('click', retryFn);
+      els.formError.appendChild(btn);
+    }
+    els.formError.classList.remove('hidden');
+  }
+
+  function updateSaveBar(field) {
+    const place = state[field];
+    const f = fieldEls(field);
+    f.saveInline.classList.add('hidden');
+    if (place && !isAlreadySaved(place)) {
+      f.saveBar.classList.remove('hidden');
+    } else {
+      f.saveBar.classList.add('hidden');
+    }
+  }
+
+  function setPlace(field, place, opts) {
+    const options = opts || {};
+    state[field] = place;
+    const f = fieldEls(field);
+    f.input.value = place ? place.name : '';
+    setFieldMsg(field, '');
+    closeDropdowns();
+    updateSaveBar(field);
+    updateEndpointMarker(field);
+
+    if (options.replan && state.from && state.to && state.hasPlanned) {
+      planDrive();
+    }
+  }
+
+  // ---------- Map Setup ----------
+
+  function makeEndpointIcon(letter, cls) {
+    return L.divIcon({
+      className: '',
+      html: '<div class="pin-badge ' + cls + '">' + letter + '</div>',
+      iconSize: [30, 30],
+      iconAnchor: [15, 15],
+    });
+  }
+
+  function initMap() {
+    if (typeof L === 'undefined') {
+      els.incidentStatus.textContent = 'Map library failed to load (offline?). Route times still work.';
+      return;
+    }
+
+    map = L.map('map', { zoomControl: true }).setView([13.7563, 100.5018], 12);
+
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 19,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+    }).addTo(map);
+
+    incidentLayer = L.layerGroup().addTo(map);
+
+    map.on('click', function (ev) {
+      if (!state.pickMode) return;
+      const field = state.pickMode;
+      const lat = ev.latlng.lat;
+      const lon = ev.latlng.lng;
+      const label = 'Picked (' + lat.toFixed(4) + ', ' + lon.toFixed(4) + ')';
+      setPickMode(null);
+      setPlace(field, { name: label, lat, lon }, { replan: true });
+    });
+  }
+
+  function updateEndpointMarker(field) {
+    if (!map || typeof L === 'undefined') return;
+    const place = state[field];
+    const isFrom = field === 'from';
+    const existing = isFrom ? fromMarker : toMarker;
+
+    if (!place) {
+      if (existing) {
+        map.removeLayer(existing);
+        if (isFrom) fromMarker = null;
+        else toMarker = null;
+      }
+      return;
+    }
+
+    if (existing) {
+      existing.setLatLng([place.lat, place.lon]);
+      existing.bindTooltip((isFrom ? 'A: ' : 'B: ') + place.name);
+      return;
+    }
+
+    const marker = L.marker([place.lat, place.lon], {
+      draggable: true,
+      icon: makeEndpointIcon(isFrom ? 'A' : 'B', isFrom ? 'pin-a' : 'pin-b'),
+      zIndexOffset: 1000,
+    }).addTo(map);
+
+    marker.bindTooltip((isFrom ? 'A: ' : 'B: ') + place.name);
+    marker.on('dragend', function () {
+      const ll = marker.getLatLng();
+      const label = 'Moved (' + ll.lat.toFixed(4) + ', ' + ll.lng.toFixed(4) + ')';
+      state[field] = { name: label, lat: ll.lat, lon: ll.lng };
+      fieldEls(field).input.value = label;
+      marker.bindTooltip((isFrom ? 'A: ' : 'B: ') + label);
+      updateSaveBar(field);
+      if (state.from && state.to) {
+        planDrive();
+      }
+    });
+
+    if (isFrom) fromMarker = marker;
+    else toMarker = marker;
+  }
+
+  function setPickMode(field) {
+    state.pickMode = field;
+    els.fromPickBtn.classList.toggle('active', field === 'from');
+    els.toPickBtn.classList.toggle('active', field === 'to');
+    els.fromPickBtn.setAttribute('aria-pressed', String(field === 'from'));
+    els.toPickBtn.setAttribute('aria-pressed', String(field === 'to'));
+
+    if (!field) {
+      els.pickBanner.classList.add('hidden');
+      els.pickBanner.innerHTML = '';
+      if (map) map.getContainer().style.cursor = '';
+      return;
+    }
+
+    if (map) map.getContainer().style.cursor = 'crosshair';
+    els.pickBanner.innerHTML = '';
+    const msg = document.createElement('span');
+    msg.textContent = 'Tap or click the map to set ' + (field === 'from' ? 'From (A)' : 'To (B)');
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel';
+    cancel.addEventListener('click', function () {
+      setPickMode(null);
+    });
+    els.pickBanner.appendChild(msg);
+    els.pickBanner.appendChild(cancel);
+    els.pickBanner.classList.remove('hidden');
+
+    // On mobile, bring the map into view so user can tap it immediately
+    if (window.innerWidth < 960) {
+      document.getElementById('map').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }
+
+  // ---------- Nominatim Place Search (max 1 req/s, submit only, BKK-first + Thailand fallback) ----------
+
+  let nominatimQueue = Promise.resolve();
+  const searchSeq = { from: 0, to: 0 };
+
+  function throttledNominatimFetch(url) {
+    const task = nominatimQueue.then(async function () {
+      const now = Date.now();
+      const waitMs = Math.max(0, 1100 - (now - state.lastNominatimAt));
+      if (waitMs > 0) {
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+      state.lastNominatimAt = Date.now();
+      const res = await fetch(url, { headers: { Accept: 'application/json' } });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res.json();
+    });
+    nominatimQueue = task.catch(function () {});
+    return task;
+  }
+
+  async function searchNominatim(field) {
+    const f = fieldEls(field);
+    const query = f.input.value.trim();
+    if (!query) {
+      setFieldMsg(field, 'Type a place or road name to search, or pick ⭐ / 📍.');
+      return;
+    }
+
+    const seq = ++searchSeq[field];
+    setFieldMsg(field, 'Searching Bangkok…');
+
+    try {
+      let items = await throttledNominatimFetch(NOMINATIM_BKK_URL + encodeURIComponent(query));
+      if (searchSeq[field] !== seq) return;
+      let isThailandWide = false;
+
+      if (!Array.isArray(items) || items.length === 0) {
+        setFieldMsg(field, 'Not found in Bangkok — searching Thailand-wide…');
+        items = await throttledNominatimFetch(NOMINATIM_TH_URL + encodeURIComponent(query));
+        if (searchSeq[field] !== seq) return;
+        isThailandWide = true;
+      }
+
+      setFieldMsg(field, '');
+      renderSearchResults(field, items, isThailandWide, query);
+    } catch (_) {
+      if (searchSeq[field] !== seq) return;
+      setFieldMsg(field, 'Search failed. Check connection or pick on map.', true);
+    }
+  }
+
+  async function searchNominatimThailand(field, query) {
+    const q = String(query != null ? query : fieldEls(field).input.value).trim();
+    if (!q) return;
+
+    const seq = ++searchSeq[field];
+    setFieldMsg(field, 'Searching all of Thailand…');
+
+    try {
+      const items = await throttledNominatimFetch(NOMINATIM_TH_URL + encodeURIComponent(q));
+      if (searchSeq[field] !== seq) return;
+      setFieldMsg(field, '');
+      renderSearchResults(field, items, true, q);
+    } catch (_) {
+      if (searchSeq[field] !== seq) return;
+      setFieldMsg(field, 'Search failed. Check connection or pick on map.', true);
+    }
+  }
+
+  function renderSearchResults(field, items, isThailandWide, query) {
+    closeDropdowns();
+    const dd = fieldEls(field).dropdown;
+    dd.innerHTML = '';
+    dd.dataset.kind = 'search';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'dropdown-header';
+    hdr.textContent = isThailandWide
+      ? 'Search results (All of Thailand)'
+      : 'Search results (Bangkok)';
+    dd.appendChild(hdr);
+
+    if (!Array.isArray(items) || items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'dropdown-empty';
+      empty.textContent = 'Nothing found. Try a road name or pick on map.';
+      dd.appendChild(empty);
+      dd.classList.remove('hidden');
+      return;
+    }
+
+    items.slice(0, 5).forEach(function (item) {
+      const lat = parseFloat(item.lat);
+      const lon = parseFloat(item.lon);
+      const outside = !BKK.isInBkkBox(lat, lon);
+      const row = document.createElement('div');
+      row.className = 'dropdown-item';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dropdown-pick';
+      const shortName = item.name || item.display_name.split(',')[0];
+      btn.innerHTML =
+        '<span>' + escapeHtml(shortName) +
+        (outside ? ' <span class="outside-tag">outside Bangkok</span>' : '') +
+        '</span>' +
+        '<span class="dropdown-sub">' + escapeHtml(item.display_name) + '</span>';
+      btn.addEventListener('click', function () {
+        setPlace(
+          field,
+          {
+            name: shortName,
+            lat,
+            lon,
+          },
+          { replan: true }
+        );
+      });
+      row.appendChild(btn);
+      dd.appendChild(row);
+    });
+
+    if (!isThailandWide) {
+      const moreRow = document.createElement('div');
+      moreRow.className = 'dropdown-item dropdown-action';
+      const moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'dropdown-pick dropdown-th-btn';
+      moreBtn.textContent = 'Not here? Search all of Thailand';
+      moreBtn.addEventListener('click', function (ev) {
+        ev.stopPropagation();
+        moreBtn.disabled = true;
+        moreBtn.textContent = 'Searching all of Thailand…';
+        searchNominatimThailand(field, query);
+      });
+      moreRow.appendChild(moreBtn);
+      dd.appendChild(moreRow);
+    }
+
+    dd.classList.remove('hidden');
+  }
+
+  function toggleSavedMenu(field) {
+    const dd = fieldEls(field).dropdown;
+    const wasOpen = !dd.classList.contains('hidden') && dd.dataset.kind === 'saved';
+    closeDropdowns();
+    if (wasOpen) return;
+
+    dd.innerHTML = '';
+    dd.dataset.kind = 'saved';
+
+    const presetHdr = document.createElement('div');
+    presetHdr.className = 'dropdown-header';
+    presetHdr.textContent = 'Presets';
+    dd.appendChild(presetHdr);
+
+    BKK.PRESETS.forEach(function (p) {
+      const row = document.createElement('div');
+      row.className = 'dropdown-item';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dropdown-pick';
+      btn.innerHTML =
+        '<span>' + escapeHtml(p.name) + '</span>' +
+        '<span class="dropdown-sub">' + p.lat.toFixed(4) + ', ' + p.lon.toFixed(4) + '</span>';
+      btn.addEventListener('click', function () {
+        setPlace(field, { name: p.name, lat: p.lat, lon: p.lon, preset: true }, { replan: true });
+      });
+      row.appendChild(btn);
+      dd.appendChild(row);
+    });
+
+    const userPlaces = loadUserPlaces();
+    const userHdr = document.createElement('div');
+    userHdr.className = 'dropdown-header';
+    userHdr.textContent = 'Your saved places';
+    dd.appendChild(userHdr);
+
+    if (userPlaces.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'dropdown-empty';
+      empty.textContent = 'No saved places yet. Pick a place and tap "☆ Save as…".';
+      dd.appendChild(empty);
+    } else {
+      userPlaces.forEach(function (p, idx) {
+        const row = document.createElement('div');
+        row.className = 'dropdown-item';
+
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'dropdown-pick';
+        btn.innerHTML =
+          '<span>' + escapeHtml(p.name) + '</span>' +
+          '<span class="dropdown-sub">' + p.lat.toFixed(4) + ', ' + p.lon.toFixed(4) + '</span>';
+        btn.addEventListener('click', function () {
+          setPlace(field, { name: p.name, lat: p.lat, lon: p.lon }, { replan: true });
+        });
+
+        const del = document.createElement('button');
+        del.type = 'button';
+        del.className = 'dropdown-del';
+        del.title = 'Delete ' + p.name;
+        del.setAttribute('aria-label', 'Delete ' + p.name);
+        del.textContent = '×';
+        del.addEventListener('click', function (ev) {
+          ev.stopPropagation();
+          const next = loadUserPlaces();
+          next.splice(idx, 1);
+          saveUserPlaces(next);
+          updateSaveBar('from');
+          updateSaveBar('to');
+          toggleSavedMenu(field); // re-open refreshed
+          toggleSavedMenu(field);
+        });
+
+        row.appendChild(btn);
+        row.appendChild(del);
+        dd.appendChild(row);
+      });
+    }
+
+    dd.classList.remove('hidden');
+    fieldEls(field).savedBtn.setAttribute('aria-expanded', 'true');
+  }
+
+  // ---------- Geolocation ----------
+
+  function useMyLocation() {
+    if (!navigator.geolocation) {
+      setFieldMsg('from', 'Geolocation is not available in this browser.', true);
+      return;
+    }
+    setFieldMsg('from', 'Getting your location…');
+    navigator.geolocation.getCurrentPosition(
+      function (pos) {
+        const lat = pos.coords.latitude;
+        const lon = pos.coords.longitude;
+        setPlace(
+          'from',
+          { name: 'My location (' + lat.toFixed(4) + ', ' + lon.toFixed(4) + ')', lat, lon },
+          { replan: true }
+        );
+      },
+      function (err) {
+        if (err && err.code === 1) {
+          setFieldMsg('from', 'Location access denied. Search a place or pick on map.', true);
+        } else {
+          setFieldMsg('from', 'Could not determine location. Search a place or pick on map.', true);
+        }
+      },
+      { enableHighAccuracy: false, timeout: 10000 }
+    );
+  }
+
+  // ---------- Longdo Incidents ----------
+
+  async function fetchIncidents() {
+    try {
+      const res = await fetch(LONGDO_EVENTS_URL);
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      if (!Array.isArray(data)) throw new Error('Unexpected feed format');
+      state.incidents = data;
+      state.incidentsUpdatedAt = new Date();
+      state.incidentsError = null;
+      renderIncidentLayer();
+      renderIncidentStatus();
+      if (state.hasPlanned && state.from && state.to) {
+        recomputeFromCache();
+      }
+    } catch (_) {
+      state.incidentsError = 'Could not load Longdo incident feed.';
+      renderIncidentStatus();
+    }
+  }
+
+  function incidentKey(inc) {
+    return inc.eid != null ? String(inc.eid) : (inc.latitude + ',' + inc.longitude + ',' + inc.title);
+  }
+
+  function getActiveBangkokIncidents() {
+    const now = new Date();
+    return state.incidents.filter(
+      (inc) => BKK.isIncidentInViewbox(inc) && BKK.isIncidentActive(inc, now)
+    );
+  }
+
+  function getPlannedRouteIncidents() {
+    const seen = new Set();
+    const list = [];
+    state.currentRoutes.forEach(function (r) {
+      (r.incidents || []).forEach(function (inc) {
+        const key = incidentKey(inc);
+        if (!seen.has(key)) {
+          seen.add(key);
+          list.push(inc);
+        }
+      });
+    });
+    return list;
+  }
+
+  function renderIncidentStatus() {
+    els.incidentStatus.innerHTML = '';
+    if (state.incidentsError) {
+      const span = document.createElement('span');
+      span.textContent = state.incidentsError;
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'btn-secondary compact-btn';
+      retry.textContent = 'Retry';
+      retry.addEventListener('click', fetchIncidents);
+      els.incidentStatus.appendChild(span);
+      els.incidentStatus.appendChild(retry);
+      return;
+    }
+
+    const updatedStr = state.incidentsUpdatedAt ? fmtHHMM(state.incidentsUpdatedAt) : '--:--';
+    const activeBkk = getActiveBangkokIncidents();
+    if (state.hasPlanned && state.currentRoutes.length > 0) {
+      const routeIncs = getPlannedRouteIncidents();
+      els.incidentStatus.textContent =
+        'Incidents updated ' + updatedStr + ' · ' +
+        activeBkk.length + ' active in Bangkok - ' + routeIncs.length + ' within 300 m of route';
+      return;
+    }
+
+    els.incidentStatus.textContent =
+      'Incidents updated ' + updatedStr + ' · ' + activeBkk.length + ' active in Bangkok';
+  }
+
+  function addIncidentMarker(inc, opacity, zIndexOffset) {
+    const lat = parseFloat(inc.latitude);
+    const lon = parseFloat(inc.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    const meta = incidentMeta(inc);
+    const icon = L.divIcon({
+      className: '',
+      html: '<div class="inc-marker ' + meta.cls + '" title="' + escapeHtml(meta.label) + '">' + meta.code + '</div>',
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+    });
+
+    const popupHtml =
+      '<div class="inc-popup">' +
+      '<div class="inc-popup-title">' + escapeHtml(meta.label) + ': ' + escapeHtml(inc.title || '') + '</div>' +
+      '<div>' + escapeHtml(inc.description || '') + '</div>' +
+      '<div class="inc-popup-meta">' +
+      escapeHtml(inc.start || '') + ' – ' + escapeHtml(inc.stop || '') + '<br>' +
+      'from iTIC / Longdo events' +
+      '</div></div>';
+
+    L.marker([lat, lon], { icon, opacity, zIndexOffset }).bindPopup(popupHtml).addTo(incidentLayer);
+  }
+
+  function renderIncidentLayer() {
+    if (!map || !incidentLayer || typeof L === 'undefined') return;
+    incidentLayer.clearLayers();
+
+    const activeBkk = getActiveBangkokIncidents();
+
+    if (state.hasPlanned && state.currentRoutes.length > 0) {
+      // Keep every active Bangkok-area incident visible at 0.45 opacity,
+      // and show incidents within 300 m of the route at full opacity on top.
+      const routeIncs = getPlannedRouteIncidents();
+      const routeKeys = new Set(routeIncs.map(incidentKey));
+
+      activeBkk.forEach(function (inc) {
+        if (!routeKeys.has(incidentKey(inc))) {
+          addIncidentMarker(inc, 0.45, 0);
+        }
+      });
+
+      routeIncs.forEach(function (inc) {
+        addIncidentMarker(inc, 1, 600);
+      });
+    } else {
+      // No route yet: show active Bangkok incidents at full opacity
+      activeBkk.forEach(function (inc) {
+        addIncidentMarker(inc, 1, 0);
+      });
+    }
+  }
+
+  // ---------- OSRM Routing & Planning ----------
+
+  async function planDrive() {
+    showFormError('');
+
+    // If user typed an exact saved/preset name without clicking dropdown, resolve it
+    ['from', 'to'].forEach(function (field) {
+      if (!state[field]) {
+        const val = fieldEls(field).input.value.trim().toLowerCase();
+        if (val) {
+          const match = getAllSavedPlaces().find((p) => p.name.toLowerCase() === val);
+          if (match) state[field] = { name: match.name, lat: match.lat, lon: match.lon, preset: match.preset };
+        }
+      }
+    });
+
+    if (!state.from || !state.to) {
+      showFormError('Choose both From and To places (press Enter / 🔍, use ⭐ saved places, or 📍 pick on map).');
+      return;
+    }
+
+    const key = routeCacheKey(state.from, state.to);
+    if (state.routeCache.has(key)) {
+      state.hasPlanned = true;
+      recomputeFromCache(true);
+      return;
+    }
+
+    els.planBtn.disabled = true;
+    els.planBtn.textContent = 'Finding routes…';
+
+    try {
+      const url =
+        OSRM_BASE +
+        state.from.lon + ',' + state.from.lat + ';' +
+        state.to.lon + ',' + state.to.lat +
+        '?alternatives=3&overview=full&geometries=geojson&steps=true';
+      const res = await fetch(url);
+      if (!res.ok) throw new Error('OSRM HTTP ' + res.status);
+      const data = await res.json();
+
+      if (data.code !== 'Ok' || !Array.isArray(data.routes) || data.routes.length === 0) {
+        showFormError('No driving route found between these two points.');
+        return;
+      }
+
+      state.routeCache.set(key, data.routes.slice(0, 3));
+      state.hasPlanned = true;
+      recomputeFromCache(true);
+    } catch (_) {
+      showFormError('Could not fetch routes from OSRM. Please try again.', planDrive);
+    } finally {
+      els.planBtn.disabled = false;
+      els.planBtn.textContent = 'Plan drive';
+    }
+  }
+
+  function recomputeFromCache(fitMap) {
+    if (!state.from || !state.to) return;
+    const key = routeCacheKey(state.from, state.to);
+    const rawRoutes = state.routeCache.get(key);
+    if (!rawRoutes) return;
+
+    const { hour, minute } = parseTimeInput(state.time);
+    const chosenDate = BKK.bangkokDateForDayTime(state.day, hour, minute, new Date());
+
+    const enriched = rawRoutes.map(function (r, idx) {
+      const distanceKm = r.distance / 1000;
+      const osrmMinutes = r.duration / 60;
+      const coords = r.geometry && r.geometry.coordinates ? r.geometry.coordinates : [];
+      const roads = BKK.topRoadsFromSteps(r.legs, 3);
+      const split = BKK.splitRoute(r);
+
+      let tripKind = 'bangkok';
+      if (split.bkkKm <= 1e-6) {
+        tripKind = 'outside';
+      } else if (split.outKm > 1e-6) {
+        tripKind = 'mixed';
+      }
+
+      let calc;
+      let departDateForIncidents = chosenDate;
+
+      if (tripKind === 'outside') {
+        if (state.mode === 'arrive') {
+          departDateForIncidents = new Date(chosenDate.getTime() - osrmMinutes * 60000);
+        }
+        calc = {
+          ok: true,
+          kind: 'outside',
+          bkkMinutes: 0,
+          outMinutes: osrmMinutes,
+          totalMinutes: osrmMinutes,
+          minutes: osrmMinutes,
+          departDate: departDateForIncidents,
+          segments: [],
+        };
+      } else if (tripKind === 'mixed') {
+        if (state.mode === 'arrive') {
+          const bkkTargetArrive = new Date(chosenDate.getTime() - split.outEmptyMin * 60000);
+          const lb = BKK.leaveBy(split.bkkKm, bkkTargetArrive);
+          if (lb.ok) {
+            departDateForIncidents = lb.departDate;
+            calc = {
+              ok: true,
+              kind: 'mixed',
+              departDate: lb.departDate,
+              bkkMinutes: lb.minutes,
+              outMinutes: split.outEmptyMin,
+              buffer: lb.buffer,
+              totalMinutes: lb.minutes + split.outEmptyMin,
+              minutes: lb.minutes + split.outEmptyMin,
+              segments: lb.segments,
+            };
+          } else {
+            calc = {
+              ok: false,
+              kind: 'mixed',
+              reason: lb.reason,
+              bkkMinutes: null,
+              outMinutes: split.outEmptyMin,
+              totalMinutes: null,
+              minutes: null,
+              segments: [],
+            };
+          }
+        } else {
+          calc = BKK.tripEstimate(split, chosenDate);
+        }
+      } else {
+        // All inside Bangkok — unchanged from Round 1
+        if (state.mode === 'arrive') {
+          const lb = BKK.leaveBy(distanceKm, chosenDate);
+          if (lb.ok) {
+            departDateForIncidents = lb.departDate;
+            calc = Object.assign({}, lb, {
+              kind: 'bangkok',
+              bkkMinutes: lb.minutes,
+              outMinutes: 0,
+              totalMinutes: lb.minutes,
+            });
+          } else {
+            calc = Object.assign({}, lb, { kind: 'bangkok' });
+          }
+        } else {
+          const tm = BKK.tripMinutes(distanceKm, chosenDate);
+          if (tm.ok) {
+            calc = Object.assign({}, tm, {
+              kind: 'bangkok',
+              bkkMinutes: tm.minutes,
+              outMinutes: 0,
+              totalMinutes: tm.minutes,
+            });
+          } else {
+            calc = Object.assign({}, tm, { kind: 'bangkok' });
+          }
+        }
+      }
+
+      // Nationwide active incidents within 300 m of the full route
+      const incidents = BKK.incidentsNearRoute(state.incidents, coords, departDateForIncidents, ROUTE_INCIDENT_RADIUS_M);
+
+      return {
+        rawIndex: idx,
+        distanceKm,
+        osrmMinutes,
+        split,
+        tripKind,
+        coords,
+        roads,
+        calc,
+        iticMinutes: tripKind === 'outside' ? null : (calc.ok ? calc.totalMinutes : null),
+        departDate: departDateForIncidents,
+        chosenDate,
+        incidents,
+      };
+    });
+
+    state.currentRoutes = BKK.rankRoutes(enriched);
+    state.selectedRouteIndex = 0;
+
+    renderAnswerCard();
+    renderWaitAdvice();
+    renderRouteCards();
+    renderDepartureCurve();
+    renderRoutesOnMap(Boolean(fitMap));
+    renderIncidentLayer();
+    renderIncidentStatus();
+    updateHeatmapHighlight();
+  }
+
+  // ---------- Rendering: Answer Card ----------
+
+  function basisTextForTrip(tripKind) {
+    if (tripKind === 'outside') {
+      return 'Basis: ' + BKK.OUTSIDE_BASIS_TEXT;
+    }
+    if (tripKind === 'mixed') {
+      return BKK.BASIS_TEXT + ' ' + BKK.OUTSIDE_BASIS_TEXT;
+    }
+    return BKK.BASIS_TEXT;
+  }
+
+  function renderAnswerCard() {
+    const rec = state.currentRoutes[0];
+    if (!rec) return;
+
+    els.answerSection.classList.remove('hidden');
+    const basis = basisTextForTrip(rec.tripKind);
+    els.answerBasis.textContent = basis;
+    els.footerBasis.textContent = basis;
+
+    const osrmRounded = Math.max(1, Math.round(rec.osrmMinutes));
+
+    if (rec.tripKind === 'outside') {
+      // All outside Bangkok: OSRM empty-road time only, no congestion band
+      els.answerTime.textContent = '≈ ' + formatDuration(rec.osrmMinutes);
+      els.answerBand.textContent = '';
+      els.answerBand.className = 'band-chip hidden';
+      els.answerVerdict.textContent = BKK.NO_DATA_OUTSIDE_TEXT;
+
+      if (state.mode === 'arrive') {
+        els.answerOsrm.textContent =
+          'Empty-road time (OSRM): ' + formatDuration(rec.osrmMinutes) +
+          ' · ' + rec.distanceKm.toFixed(1) + ' km. Leave by ' +
+          fmtHHMM(rec.departDate, true) + ' (empty-road).';
+      } else {
+        const arrDate = new Date(rec.departDate.getTime() + rec.osrmMinutes * 60000);
+        els.answerOsrm.textContent =
+          'Empty-road time (OSRM): ' + formatDuration(rec.osrmMinutes) +
+          ' · ' + rec.distanceKm.toFixed(1) + ' km. Arrive ≈ ' +
+          fmtHHMM(arrDate, true) + ' (empty-road).';
+      }
+    } else if (!rec.calc.ok) {
+      // Rule 1: 00:00–04:59 window — never extrapolate
+      els.answerTime.textContent = 'No iTIC data';
+      els.answerBand.textContent = '00:00–04:59';
+      els.answerBand.className = 'band-chip band-nodata';
+      els.answerVerdict.textContent = BKK.NO_DATA_REASON + '.';
+      els.answerOsrm.textContent =
+        'Empty-road time (OSRM): ' + formatDuration(rec.osrmMinutes) +
+        ' (free-flow only; no iTIC traffic data for 00:00–04:59).';
+    } else if (rec.tripKind === 'mixed') {
+      // Mixed trip: Bangkok iTIC part + outside Bangkok OSRM empty-road part
+      const firstSeg = rec.calc.segments[0];
+      const depParts = BKK.bangkokParts(rec.departDate);
+      const spd = firstSeg ? firstSeg.speed : BKK.speedAt(depParts.dayName, depParts.hour);
+      const b = BKK.band(spd);
+
+      els.answerTime.textContent = '≈ ' + formatDuration(rec.calc.totalMinutes);
+      els.answerBand.textContent = b.label + ' (BKK)';
+      els.answerBand.className = 'band-chip band-' + b.key;
+
+      els.answerVerdict.textContent =
+        'Bangkok part ' + fmtKm(rec.split.bkkKm) + ' km ≈ ' + formatDuration(rec.calc.bkkMinutes) +
+        ' (iTIC average) + outside Bangkok ' + fmtKm(rec.split.outKm) + ' km ≈ ' +
+        formatDuration(rec.split.outEmptyMin) + ' (empty-road time, no traffic data).';
+
+      if (state.mode === 'arrive') {
+        els.answerOsrm.textContent =
+          b.label + ' Bangkok traffic (' + spd.toFixed(1) + ' km/h at ' +
+          depParts.dayName + ' ' + fmtHHMM(depParts) + '). ' +
+          'Leave by ' + fmtHHMM(depParts) + ' to arrive ' + fmtHHMM(rec.chosenDate) +
+          '. Empty-road total (OSRM): ' + formatDuration(rec.osrmMinutes) + '.';
+      } else {
+        const arrDate = new Date(rec.departDate.getTime() + rec.calc.totalMinutes * 60000);
+        els.answerOsrm.textContent =
+          b.label + ' Bangkok traffic (' + spd.toFixed(1) + ' km/h at ' +
+          depParts.dayName + ' ' + fmtHHMM(depParts) + '). ' +
+          'Arrive ≈ ' + fmtHHMM(arrDate, true) +
+          '. Empty-road total (OSRM): ' + formatDuration(rec.osrmMinutes) + '.';
+      }
+    } else {
+      // All inside Bangkok — unchanged
+      const iticRounded = Math.round(rec.calc.minutes);
+      const firstSeg = rec.calc.segments[0];
+      const depParts = BKK.bangkokParts(rec.departDate);
+      const spd = firstSeg ? firstSeg.speed : BKK.speedAt(depParts.dayName, depParts.hour);
+      const b = BKK.band(spd);
+
+      els.answerTime.textContent = '≈ ' + formatDuration(rec.calc.minutes);
+      els.answerBand.textContent = b.label;
+      els.answerBand.className = 'band-chip band-' + b.key;
+
+      const buf = state.mode === 'arrive' ? rec.calc.buffer : BKK.bufferMinutes(rec.calc.minutes);
+      const totalDoorToDoor = Math.round(rec.calc.minutes + buf);
+
+      if (state.mode === 'arrive') {
+        els.answerVerdict.textContent =
+          b.label + ' traffic (' + spd.toFixed(1) + ' km/h city-wide at ' +
+          depParts.dayName + ' ' + fmtHHMM(depParts) + '). ' +
+          'Leave by ' + fmtHHMM(depParts) + ' to arrive ' + fmtHHMM(rec.chosenDate) +
+          ' (allow ' + totalDoorToDoor + ' min door to door).';
+      } else {
+        const arrDate = new Date(rec.departDate.getTime() + rec.calc.minutes * 60000);
+        els.answerVerdict.textContent =
+          b.label + ' traffic (' + spd.toFixed(1) + ' km/h city-wide at ' +
+          depParts.dayName + ' ' + fmtHHMM(depParts) + '). ' +
+          'Arrive ≈ ' + fmtHHMM(arrDate, true) + '. Allow ' + totalDoorToDoor + ' min door to door.';
+      }
+
+      const added = Math.max(0, iticRounded - osrmRounded);
+      els.answerOsrm.textContent =
+        'Empty-road time (OSRM): ' + formatDuration(rec.osrmMinutes) + '. Traffic adds ≈ ' + added + ' min.';
+    }
+
+    // Active incidents on recommended route (covers the whole route)
+    if (rec.incidents.length > 0) {
+      els.answerAvoid.innerHTML = '';
+      rec.incidents.forEach(function (inc) {
+        const meta = incidentMeta(inc);
+        const until = formatUntil(inc.stop);
+        const line = document.createElement('div');
+        line.textContent =
+          '⚠ Avoid — ' + meta.label + ': ' + (inc.title || 'Incident on route') +
+          (until ? ', ' + until : '');
+        els.answerAvoid.appendChild(line);
+      });
+      els.answerAvoid.classList.remove('hidden');
+    } else {
+      els.answerAvoid.innerHTML = '';
+      els.answerAvoid.classList.add('hidden');
+    }
+  }
+
+  // ---------- Rendering: Go now or wait? Card ----------
+
+  function renderWaitAdvice() {
+    const route = state.currentRoutes[state.selectedRouteIndex] || state.currentRoutes[0];
+
+    // Show only in Leave-at mode, and hide for all-outside trips
+    if (!route || state.mode !== 'leave' || route.tripKind === 'outside') {
+      els.waitSection.classList.add('hidden');
+      return;
+    }
+
+    const baseDate = state.isNowTime ? new Date() : route.chosenDate;
+    const isMixed = route.tripKind === 'mixed';
+    const distKm = isMixed ? route.split.bkkKm : route.distanceKm;
+    const advice = isMixed
+      ? BKK.waitAdvice(distKm, baseDate, undefined, { outEmptyMin: route.split.outEmptyMin })
+      : BKK.waitAdvice(distKm, baseDate);
+
+    els.waitSection.classList.remove('hidden');
+    els.waitTitle.textContent = state.isNowTime
+      ? 'Go now or wait?'
+      : 'Leave at ' + state.time + ' or wait?';
+    els.waitVerdict.textContent = advice.text;
+    els.waitBasis.textContent = BKK.BASIS_TEXT;
+
+    if (route.tripKind === 'mixed') {
+      els.waitMixedNote.textContent =
+        'Based on the Bangkok part only (' + fmtKm(route.split.bkkKm) +
+        ' km) — outside Bangkok has no traffic data.';
+      els.waitMixedNote.classList.remove('hidden');
+    } else {
+      els.waitMixedNote.textContent = '';
+      els.waitMixedNote.classList.add('hidden');
+    }
+
+    // One row of 5 pills: Now · +30 · +60 · +90 · +120
+    els.waitPills.innerHTML = '';
+    advice.options.forEach(function (opt, idx) {
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      const bandKey = opt.ok ? opt.band.key : 'nodata';
+      const isBest = advice.best === idx && opt.ok;
+      pill.className = 'wait-pill band-' + bandKey + (isBest ? ' is-best' : '');
+      const offsetLabel = opt.offsetMin === 0 ? 'Now' : '+' + opt.offsetMin;
+      const departStr = fmtHHMM(opt.depart, false);
+      const minStr = opt.ok ? Math.round(opt.minutes) + ' min' : '—';
+
+      pill.title =
+        offsetLabel + ' (' + departStr + '): ' +
+        (opt.ok
+          ? opt.minutes.toFixed(1) + ' min (' + opt.speedAtDepart.toFixed(1) + ' km/h, ' + opt.band.label + ')'
+          : BKK.NO_DATA_REASON);
+
+      pill.innerHTML =
+        '<span class="wait-pill-offset">' + escapeHtml(offsetLabel) + '</span>' +
+        '<span class="wait-pill-depart">' + escapeHtml(departStr) + '</span>' +
+        '<span class="wait-pill-min">' + escapeHtml(minStr) + '</span>';
+
+      pill.addEventListener('click', function () {
+        const dp = BKK.bangkokParts(opt.depart);
+        const keepNow = opt.offsetMin === 0 && state.isNowTime;
+        setDayAndTime(dp.dayName, pad2(dp.hour) + ':' + pad2(dp.minute), { isNow: keepNow });
+      });
+
+      els.waitPills.appendChild(pill);
+    });
+
+    // Small verification table under the pills (depart, minutes, [leave BKK], arrive)
+    const rows = [
+      isMixed
+        ? '<thead><tr><th>Depart</th><th>Minutes (BKK)</th><th>Leave BKK</th><th>Arrive ≈</th></tr></thead><tbody>'
+        : '<thead><tr><th>Depart</th><th>Minutes</th><th>Arrive</th></tr></thead><tbody>',
+    ];
+    advice.options.forEach(function (opt, idx) {
+      const offsetLabel = opt.offsetMin === 0 ? 'Now' : '+' + opt.offsetMin;
+      const departStr = fmtHHMM(opt.depart, false) + ' (' + offsetLabel + ')';
+      const minStr = opt.ok ? opt.minutes.toFixed(1) + ' min' : '—';
+      const exitStr = opt.ok && opt.exitBkk ? fmtHHMM(opt.exitBkk, true) : '—';
+      const arrStr = opt.ok ? fmtHHMM(opt.arrive, true) : '—';
+      const isBest = advice.best === idx && opt.ok;
+      rows.push(
+        '<tr' + (isBest ? ' class="is-best"' : '') + '>' +
+        '<td>' + escapeHtml(departStr) + '</td>' +
+        '<td>' + escapeHtml(minStr) + '</td>' +
+        (isMixed ? '<td>' + escapeHtml(exitStr) + '</td>' : '') +
+        '<td>' + escapeHtml(arrStr) + '</td>' +
+        '</tr>'
+      );
+    });
+    rows.push('</tbody>');
+    els.waitTable.innerHTML = rows.join('');
+  }
+
+  // ---------- Rendering: Route Cards ----------
+
+  function renderRouteCards() {
+    els.routesSection.classList.remove('hidden');
+    els.routeCards.innerHTML = '';
+
+    state.currentRoutes.forEach(function (r, idx) {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.className = 'route-card' + (idx === state.selectedRouteIndex ? ' selected' : '');
+
+      const label = idx === 0 ? 'Recommended' : 'Alternative ' + (idx + 1);
+      let metricStr;
+      let subStr;
+
+      if (r.tripKind === 'outside') {
+        metricStr = '≈ ' + formatDuration(r.osrmMinutes) + ' empty-road';
+        subStr = 'Empty-road (OSRM): ' + formatDuration(r.osrmMinutes) + ' (outside Bangkok)';
+      } else if (r.tripKind === 'mixed') {
+        metricStr = r.calc.ok ? '≈ ' + formatDuration(r.calc.totalMinutes) : 'No iTIC data';
+        subStr =
+          'Bangkok ' + fmtKm(r.split.bkkKm) + ' km (' +
+          (r.calc.ok ? '≈ ' + formatDuration(r.calc.bkkMinutes) + ' iTIC' : 'no iTIC data') +
+          ') + outside ' + fmtKm(r.split.outKm) + ' km (≈ ' + formatDuration(r.split.outEmptyMin) +
+          ' OSRM) · Empty-road (OSRM): ' + formatDuration(r.osrmMinutes);
+      } else {
+        metricStr = r.calc.ok ? '≈ ' + formatDuration(r.calc.minutes) + ' iTIC' : 'No iTIC data';
+        subStr = 'Empty-road (OSRM): ' + formatDuration(r.osrmMinutes);
+      }
+
+      const roadsStr = r.roads.length > 0 ? r.roads.join(' → ') : 'Unnamed local roads';
+
+      let badgesHtml = '';
+      if (r.incidents.length > 0) {
+        badgesHtml = '<div class="route-badges">' +
+          r.incidents.map(function (inc) {
+            const meta = incidentMeta(inc);
+            const until = formatUntil(inc.stop);
+            return '<span class="incident-badge">⚠ ' +
+              escapeHtml(meta.label) + ': ' + escapeHtml(inc.title || '') +
+              (until ? ', ' + escapeHtml(until) : '') +
+              '</span>';
+          }).join('') +
+          '</div>';
+      }
+
+      card.innerHTML =
+        '<div class="route-card-top">' +
+          '<span class="route-label' + (idx === 0 ? ' is-rec' : '') + '">' + escapeHtml(label) + '</span>' +
+          '<span class="route-metrics">' + escapeHtml(metricStr) + ' · ' + r.distanceKm.toFixed(1) + ' km</span>' +
+        '</div>' +
+        '<div class="route-sub">' + escapeHtml(subStr) + '</div>' +
+        '<div class="route-roads">Via: ' + escapeHtml(roadsStr) + '</div>' +
+        badgesHtml;
+
+      card.addEventListener('click', function () {
+        state.selectedRouteIndex = idx;
+        renderWaitAdvice();
+        renderRouteCards();
+        renderDepartureCurve();
+        renderRoutesOnMap(false);
+      });
+
+      els.routeCards.appendChild(card);
+    });
+  }
+
+  // ---------- Rendering: Routes on Map ----------
+
+  function renderRoutesOnMap(fitBounds) {
+    if (!map || typeof L === 'undefined') return;
+
+    routeLayers.forEach(function (l) {
+      map.removeLayer(l);
+    });
+    routeLayers = [];
+
+    const allBounds = [];
+
+    // Draw alternatives first, then recommended/selected on top
+    const drawOrder = state.currentRoutes
+      .map(function (r, idx) { return { r, idx }; })
+      .sort(function (a, b) {
+        if (a.idx === state.selectedRouteIndex) return 1;
+        if (b.idx === state.selectedRouteIndex) return -1;
+        return b.idx - a.idx;
+      });
+
+    drawOrder.forEach(function (item) {
+      const idx = item.idx;
+      const r = item.r;
+      if (!r.coords.length) return;
+      const latlngs = r.coords.map(function (c) { return [c[1], c[0]]; });
+      const isRec = idx === 0;
+      const isSel = idx === state.selectedRouteIndex;
+
+      const style = isRec
+        ? { color: '#2563eb', weight: isSel ? 7 : 5, opacity: isSel ? 0.95 : 0.75 }
+        : { color: isSel ? '#0f766e' : '#64748b', weight: isSel ? 6 : 4, opacity: isSel ? 0.95 : 0.6 };
+
+      const poly = L.polyline(latlngs, style).addTo(map);
+      poly.on('click', function () {
+        state.selectedRouteIndex = idx;
+        renderWaitAdvice();
+        renderRouteCards();
+        renderDepartureCurve();
+        renderRoutesOnMap(false);
+      });
+      routeLayers.push(poly);
+      allBounds.push(poly.getBounds());
+    });
+
+    if (fitBounds && allBounds.length > 0) {
+      const combined = allBounds[0];
+      for (let i = 1; i < allBounds.length; i++) {
+        combined.extend(allBounds[i]);
+      }
+      map.fitBounds(combined, { padding: [36, 36] });
+    }
+  }
+
+  // ---------- Rendering: Best Time to Leave (SVG Chart + Table) ----------
+
+  function renderDepartureCurve() {
+    const route = state.currentRoutes[state.selectedRouteIndex] || state.currentRoutes[0];
+    if (!route) return;
+
+    // Hide chart and heatmap for all-outside trips; apply to Bangkok part only for mixed trips
+    if (route.tripKind === 'outside') {
+      els.curveSection.classList.add('hidden');
+      els.heatmapSection.classList.add('hidden');
+      return;
+    }
+
+    els.heatmapSection.classList.remove('hidden');
+    const curveDistKm = route.tripKind === 'mixed' ? route.split.bkkKm : route.distanceKm;
+    const curve = BKK.departureCurve(curveDistKm, state.day);
+    els.curveSection.classList.remove('hidden');
+    els.curveTitle.textContent =
+      route.tripKind === 'mixed'
+        ? 'Best time to leave — Bangkok part (' + state.day + ', ' + fmtKm(curveDistKm) + ' km)'
+        : 'Best time to leave (' + state.day + ', ' + route.distanceKm.toFixed(1) + ' km)';
+    els.curveBasis.textContent = BKK.BASIS_TEXT;
+
+    if (curve.bestIndex >= 0 && curve.worstIndex >= 0) {
+      const bestEntry = curve.hours[curve.bestIndex];
+      const worstEntry = curve.hours[curve.worstIndex];
+      els.curveSummary.textContent =
+        'Best: leave ' + pad2(bestEntry.hour) + ':00 (' + Math.round(bestEntry.minutes) + ' min). ' +
+        'Worst: ' + pad2(worstEntry.hour) + ':00 (' + Math.round(worstEntry.minutes) + ' min).';
+    } else {
+      els.curveSummary.textContent = 'Trip exceeds the 05:00–23:59 iTIC data window for all departure hours.';
+    }
+
+    const { hour: chosenHour } = parseTimeInput(state.time);
+    const activeHour = route.calc.ok ? BKK.bangkokParts(route.departDate).hour : chosenHour;
+
+    // Build inline SVG bar chart
+    const W = 608;
+    const H = 205;
+    const padL = 34;
+    const padR = 10;
+    const padT = 26;
+    const padB = 28;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const validMins = curve.hours.filter(Boolean).map((e) => e.minutes);
+    const maxVal = validMins.length ? Math.max.apply(null, validMins) : 10;
+    const yMax = Math.max(5, Math.ceil(maxVal / 5) * 5);
+
+    const slotW = plotW / BKK.HOURS.length;
+    const barW = Math.max(12, slotW - 6);
+
+    const barColorVar = {
+      light: 'var(--band-light-bar)',
+      moderate: 'var(--band-moderate-bar)',
+      heavy: 'var(--band-heavy-bar)',
+      severe: 'var(--band-severe-bar)',
+    };
+
+    const parts = [];
+    parts.push('<svg class="curve-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Travel time by departure hour on ' + state.day + '">');
+
+    // Horizontal grid lines (0, mid, top)
+    [0, Math.round(yMax / 2), yMax].forEach(function (tick) {
+      const y = padT + plotH - (tick / yMax) * plotH;
+      parts.push('<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="var(--border)" stroke-width="1" />');
+      parts.push('<text x="' + (padL - 5) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="10" fill="var(--text-muted)">' + tick + 'm</text>');
+    });
+
+    curve.hours.forEach(function (entry, i) {
+      const hr = BKK.HOURS[i];
+      const x = padL + i * slotW + (slotW - barW) / 2;
+      const cx = x + barW / 2;
+      const isBest = i === curve.bestIndex;
+      const isWorst = i === curve.worstIndex;
+      const isSel = hr === activeHour;
+
+      if (entry) {
+        const h = Math.max(2, (entry.minutes / yMax) * plotH);
+        const y = padT + plotH - h;
+        const fill = barColorVar[entry.band.key] || '#64748b';
+        let stroke = 'none';
+        let strokeWidth = 0;
+        if (isBest) {
+          stroke = '#15803d';
+          strokeWidth = 2.5;
+        } else if (isWorst) {
+          stroke = '#b91c1c';
+          strokeWidth = 2.5;
+        }
+        if (isSel) {
+          stroke = 'var(--ring)';
+          strokeWidth = 3;
+        }
+
+        parts.push(
+          '<rect class="curve-bar" data-hour="' + hr + '" x="' + x.toFixed(1) + '" y="' + y.toFixed(1) +
+          '" width="' + barW.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="3" fill="' + fill +
+          '" stroke="' + stroke + '" stroke-width="' + strokeWidth + '">' +
+          '<title>' + pad2(hr) + ':00 — ' + Math.round(entry.minutes) + ' min (' + entry.speed.toFixed(1) + ' km/h, ' + entry.band.label + ')</title>' +
+          '</rect>'
+        );
+
+        if (isBest) {
+          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="10" font-weight="700" fill="var(--band-light-bar)">Best</text>');
+        } else if (isWorst) {
+          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="10" font-weight="700" fill="var(--band-severe-bar)">Worst</text>');
+        }
+      } else {
+        parts.push('<text x="' + cx.toFixed(1) + '" y="' + (padT + plotH - 4).toFixed(1) + '" text-anchor="middle" font-size="10" fill="var(--text-muted)">—</text>');
+      }
+
+      parts.push(
+        '<text x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" font-size="10" font-weight="' + (isSel ? '800' : '500') + '" fill="' + (isSel ? 'var(--text)' : 'var(--text-muted)') + '">' + pad2(hr) + '</text>'
+      );
+    });
+
+    parts.push('</svg>');
+    els.curveChart.innerHTML = parts.join('');
+
+    // Bar click sets time to HH:00 and re-plans
+    els.curveChart.querySelectorAll('.curve-bar').forEach(function (bar) {
+      bar.addEventListener('click', function () {
+        const hr = parseInt(bar.dataset.hour, 10);
+        setDayAndTime(state.day, pad2(hr) + ':00');
+      });
+    });
+
+    // Compact two-row table
+    const hrRow = ['<tr><th>Hour</th>'];
+    const minRow = ['<tr><th>Min</th>'];
+    curve.hours.forEach(function (entry, i) {
+      const hr = BKK.HOURS[i];
+      const cls = hr === activeHour ? ' class="is-selected"' : '';
+      hrRow.push('<th' + cls + '>' + pad2(hr) + '</th>');
+      minRow.push('<td' + cls + '>' + (entry ? Math.round(entry.minutes) : '—') + '</td>');
+    });
+    hrRow.push('</tr>');
+    minRow.push('</tr>');
+    els.curveTable.innerHTML = '<thead>' + hrRow.join('') + '</thead><tbody>' + minRow.join('') + '</tbody>';
+  }
+
+  // ---------- Rendering: Week at a Glance Heatmap ----------
+
+  function renderHeatmap() {
+    const thead = ['<thead><tr><th>Day</th>'];
+    BKK.HOURS.forEach(function (hr) {
+      thead.push('<th>' + pad2(hr) + '</th>');
+    });
+    thead.push('</tr></thead>');
+
+    const tbody = ['<tbody>'];
+    BKK.DAYS.forEach(function (day) {
+      tbody.push('<tr><th>' + day + '</th>');
+      BKK.HOURS.forEach(function (hr) {
+        const spd = BKK.speedAt(day, hr);
+        const b = BKK.band(spd);
+        const isCrunch = day === 'Sat' && hr >= 11 && hr <= 16;
+        tbody.push(
+          '<td><button type="button" class="hm-cell-btn band-' + b.key +
+          (isCrunch ? ' is-crunch' : '') +
+          '" data-day="' + day + '" data-hour="' + hr + '" title="' +
+          day + ' ' + pad2(hr) + ':00 — ' + spd.toFixed(1) + ' km/h (' + b.label + ')' +
+          (isCrunch ? ' · Saturday midday crunch' : '') +
+          '">' + spd.toFixed(1) + '</button></td>'
+        );
+      });
+      tbody.push('</tr>');
+    });
+    tbody.push('</tbody>');
+
+    els.heatmapTable.innerHTML = thead.join('') + tbody.join('');
+    els.heatmapTable.querySelectorAll('.hm-cell-btn').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const d = btn.dataset.day;
+        const h = parseInt(btn.dataset.hour, 10);
+        setDayAndTime(d, pad2(h) + ':00');
+      });
+    });
+
+    updateHeatmapHighlight();
+  }
+
+  function updateHeatmapHighlight() {
+    const { hour } = parseTimeInput(state.time);
+    els.heatmapTable.querySelectorAll('.hm-cell-btn').forEach(function (btn) {
+      const match = btn.dataset.day === state.day && parseInt(btn.dataset.hour, 10) === hour;
+      btn.classList.toggle('is-selected', match);
+    });
+  }
+
+  // ---------- Day/Time & Mode Controls ----------
+
+  function renderDayChips() {
+    els.dayChips.innerHTML = '';
+    BKK.DAYS.forEach(function (day) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'day-chip' + (day === state.day ? ' active' : '');
+      btn.textContent = day;
+      btn.dataset.day = day;
+      btn.setAttribute('aria-pressed', String(day === state.day));
+      btn.addEventListener('click', function () {
+        setDayAndTime(day, state.time);
+      });
+      els.dayChips.appendChild(btn);
+    });
+  }
+
+  function updateNowBtnState() {
+    if (!els.nowBtn) return;
+    els.nowBtn.classList.toggle('active', state.isNowTime);
+    els.nowBtn.setAttribute('aria-pressed', String(state.isNowTime));
+  }
+
+  function setDayAndTime(day, timeStr, opts) {
+    const options = opts || {};
+    state.day = day;
+    state.time = timeStr;
+    state.isNowTime = Boolean(options.isNow);
+    els.timeInput.value = timeStr;
+    els.dayChips.querySelectorAll('.day-chip').forEach(function (chip) {
+      const active = chip.dataset.day === day;
+      chip.classList.toggle('active', active);
+      chip.setAttribute('aria-pressed', String(active));
+    });
+    updateNowBtnState();
+    updateHeatmapHighlight();
+    if (state.hasPlanned && state.from && state.to) {
+      // Re-plan from cached OSRM routes without calling OSRM again
+      recomputeFromCache(false);
+    }
+  }
+
+  function currentBangkokRoundedDayTime() {
+    const nowParts = BKK.bangkokParts(new Date());
+    let totalMin = nowParts.hour * 60 + nowParts.minute;
+    totalMin = Math.round(totalMin / 5) * 5;
+    let dayIdx = BKK.DAYS.indexOf(nowParts.dayName);
+    if (totalMin >= 24 * 60) {
+      totalMin = 0;
+      dayIdx = (dayIdx + 1) % 7;
+    }
+    const hr = Math.floor(totalMin / 60);
+    const mn = totalMin % 60;
+    return {
+      day: BKK.DAYS[dayIdx >= 0 ? dayIdx : 0],
+      time: pad2(hr) + ':' + pad2(mn),
+    };
+  }
+
+  function refreshNowIfActive() {
+    if (!state.isNowTime) return;
+    const nowDT = currentBangkokRoundedDayTime();
+    state.day = nowDT.day;
+    state.time = nowDT.time;
+    els.timeInput.value = state.time;
+    els.dayChips.querySelectorAll('.day-chip').forEach(function (chip) {
+      const active = chip.dataset.day === state.day;
+      chip.classList.toggle('active', active);
+      chip.setAttribute('aria-pressed', String(active));
+    });
+    updateHeatmapHighlight();
+    if (state.hasPlanned && state.from && state.to && state.mode === 'leave') {
+      recomputeFromCache(false);
+    }
+  }
+
+  function setMode(mode) {
+    state.mode = mode;
+    els.modeBtns.forEach(function (btn) {
+      const active = btn.dataset.mode === mode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    if (state.hasPlanned && state.from && state.to) {
+      recomputeFromCache(false);
+    }
+  }
+
+  // ---------- Event Wiring & Initialization ----------
+
+  function initDefaults() {
+    const nowDT = currentBangkokRoundedDayTime();
+    state.day = nowDT.day;
+    state.time = nowDT.time;
+    state.isNowTime = true;
+    els.timeInput.value = state.time;
+    updateNowBtnState();
+
+    els.footerBasis.textContent = BKK.BASIS_TEXT;
+  }
+
+  function wireEvents() {
+    // Form submit = Plan drive
+    els.form.addEventListener('submit', function (ev) {
+      ev.preventDefault();
+      planDrive();
+    });
+
+    // Search on Enter inside From/To inputs (never on keystroke)
+    ['from', 'to'].forEach(function (field) {
+      const f = fieldEls(field);
+      f.input.addEventListener('keydown', function (ev) {
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          searchNominatim(field);
+        }
+      });
+      f.input.addEventListener('input', function () {
+        // User edited text manually -> clear bound coords until they select a result
+        if (state[field] && f.input.value !== state[field].name) {
+          state[field] = null;
+          updateSaveBar(field);
+        }
+      });
+    });
+
+    els.fromSearchBtn.addEventListener('click', function () { searchNominatim('from'); });
+    els.toSearchBtn.addEventListener('click', function () { searchNominatim('to'); });
+
+    els.fromSavedBtn.addEventListener('click', function () { toggleSavedMenu('from'); });
+    els.toSavedBtn.addEventListener('click', function () { toggleSavedMenu('to'); });
+
+    els.fromPickBtn.addEventListener('click', function () {
+      setPickMode(state.pickMode === 'from' ? null : 'from');
+    });
+    els.toPickBtn.addEventListener('click', function () {
+      setPickMode(state.pickMode === 'to' ? null : 'to');
+    });
+
+    els.geoBtn.addEventListener('click', useMyLocation);
+
+    els.swapBtn.addEventListener('click', function () {
+      const prevFrom = state.from;
+      const prevTo = state.to;
+      const prevFromText = els.fromInput.value;
+      const prevToText = els.toInput.value;
+      state.from = prevTo;
+      state.to = prevFrom;
+      els.fromInput.value = prevToText;
+      els.toInput.value = prevFromText;
+      updateSaveBar('from');
+      updateSaveBar('to');
+      updateEndpointMarker('from');
+      updateEndpointMarker('to');
+      if (state.hasPlanned && state.from && state.to) {
+        planDrive();
+      }
+    });
+
+    // Save place inline flow
+    document.querySelectorAll('.save-trigger').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const field = btn.dataset.field;
+        const f = fieldEls(field);
+        f.saveName.value = state[field] ? state[field].name : '';
+        f.saveInline.classList.remove('hidden');
+        f.saveName.focus();
+      });
+    });
+
+    ['from', 'to'].forEach(function (field) {
+      const f = fieldEls(field);
+      const confirmBtn = field === 'from' ? els.fromSaveConfirm : els.toSaveConfirm;
+      const cancelBtn = field === 'from' ? els.fromSaveCancel : els.toSaveCancel;
+
+      confirmBtn.addEventListener('click', function () {
+        const place = state[field];
+        const name = f.saveName.value.trim();
+        if (!place || !name) return;
+        const list = loadUserPlaces();
+        list.push({ name, lat: place.lat, lon: place.lon });
+        saveUserPlaces(list);
+        state[field] = { name, lat: place.lat, lon: place.lon };
+        f.input.value = name;
+        updateEndpointMarker(field);
+        updateSaveBar(field);
+      });
+
+      cancelBtn.addEventListener('click', function () {
+        f.saveInline.classList.add('hidden');
+      });
+    });
+
+    // Mode segmented toggle
+    els.modeBtns.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        setMode(btn.dataset.mode);
+      });
+    });
+
+    // Time input change -> re-plan from cache
+    els.timeInput.addEventListener('change', function () {
+      if (els.timeInput.value) {
+        setDayAndTime(state.day, els.timeInput.value, { isNow: false });
+      }
+    });
+
+    // "Now" button -> reset to current Bangkok time and refresh every 60 s
+    if (els.nowBtn) {
+      els.nowBtn.addEventListener('click', function () {
+        const nowDT = currentBangkokRoundedDayTime();
+        setDayAndTime(nowDT.day, nowDT.time, { isNow: true });
+      });
+    }
+
+    // Close dropdowns when clicking outside
+    document.addEventListener('click', function (ev) {
+      if (!ev.target.closest('.place-block')) {
+        closeDropdowns();
+      }
+    });
+  }
+
+  // Boot
+  initDefaults();
+  renderDayChips();
+  renderHeatmap();
+  wireEvents();
+  initMap();
+  fetchIncidents();
+  window.setInterval(fetchIncidents, 5 * 60 * 1000);
+  window.setInterval(refreshNowIfActive, 60 * 1000);
+})();
