@@ -1,0 +1,33 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "serve app on :8080",
+      "type": "shell",
+      "command": "node tests/static-server.mjs 8080",
+      "isBackground": true,
+      "problemMatcher": {
+        "owner": "static-server",
+        "pattern": { "regexp": "^__never_matches__$" },
+        "background": {
+          "beginsPattern": "^Serving ",
+          "endsPattern": "^Serving "
+        }
+      }
+    },
+    {
+      "label": "unit tests",
+      "type": "shell",
+      "command": "node --test",
+      "group": "test",
+      "problemMatcher": []
+    },
+    {
+      "label": "Firefox end-to-end checks",
+      "type": "shell",
+      "command": "node tests/firefox-e2e.mjs",
+      "group": "test",
+      "problemMatcher": []
+    }
+  ]
+}

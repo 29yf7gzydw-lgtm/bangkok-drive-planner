@@ -142,7 +142,7 @@ function makeLeaflet() {
   };
   const L = {
     map: () => mapObj,
-    tileLayer: () => layer({ kind: 'tile' }),
+    tileLayer: (url, opts) => layer({ kind: 'tile', url, opts: opts || {} }),
     layerGroup: () => layer({ kind: 'group' }),
     marker: (latlng, opts) => layer({ kind: 'marker', latlng, opts: opts || {} }),
     divIcon: (o) => o,
@@ -168,6 +168,9 @@ function makeFixedDate(nowMs) {
  * opts.geolocation -> { coords: { latitude, longitude } } returned synchronously on getCurrentPosition
  * opts.now -> Date | ms: freeze the app's clock ("Now" button, 60 s tick) at this instant
  * opts.storage -> { key: string } pre-seeded localStorage entries
+ * opts.timeScale -> multiply every app setTimeout delay (e.g. 0.001 turns a 15 s timeout into 15 ms)
+ * opts.online -> navigator.onLine (default true)
+ * opts.protocol -> location.protocol, e.g. 'file:' (default) or 'https:'
  */
 export function bootApp(opts) {
   const options = opts || {};
@@ -175,6 +178,7 @@ export function bootApp(opts) {
   const byId = new Map(elements.filter((e) => e.id).map((e) => [e.id, e]));
   const docListeners = {};
   const document = {
+    visibilityState: 'visible',
     getElementById(id) {
       if (!byId.has(id)) { const e = new FakeElement('div'); e.id = id; byId.set(id, e); }
       return byId.get(id);
@@ -194,17 +198,21 @@ export function bootApp(opts) {
   const { L, layers } = makeLeaflet();
   const fetchImpl = options.fetch || (async () => ({ ok: true, status: 200, json: async () => [] }));
 
+  const scale = Number.isFinite(options.timeScale) ? options.timeScale : 1;
   const ctx = {
     console,
-    setTimeout,
+    setTimeout: (fn, ms, ...args) => setTimeout(fn, (ms || 0) * scale, ...args),
     clearTimeout,
+    AbortController,
     setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
     document,
     localStorage,
     innerWidth: 1280,
+    location: { protocol: options.protocol || 'file:' },
     L,
     fetch: (url) => Promise.resolve().then(() => fetchImpl(String(url))),
     navigator: {
+      onLine: options.online !== false,
       geolocation: options.geolocation
         ? { getCurrentPosition: (ok) => ok(options.geolocation) }
         : undefined,
@@ -225,6 +233,10 @@ export function bootApp(opts) {
     layers,
     store,
     intervals,
+    // Fire a document-level event (e.g. 'visibilitychange') at the app's listeners
+    fireDocument(type) {
+      (docListeners[type] || []).forEach((fn) => fn(makeEvent(type)));
+    },
     // Pick a preset/saved place via the ⭐ menu (index into the menu's pick buttons)
     pickSaved(field, index) {
       $(field + '-saved-btn').click();
@@ -243,6 +255,9 @@ export function bootApp(opts) {
     },
     endpointMarkers() {
       return [...layers].filter((l) => l.kind === 'marker' && l.opts.draggable);
+    },
+    tileLayers() {
+      return [...layers].filter((l) => l.kind === 'tile');
     },
     polylines() {
       return [...layers].filter((l) => l.kind === 'polyline');

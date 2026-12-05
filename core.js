@@ -77,6 +77,37 @@
     },
   ];
 
+  // Thai public holidays (Bank of Thailand financial-institution holidays, which follow the
+  // official public-holiday list incl. substitution days). On a weekday holiday Bangkok traffic
+  // behaves much more like a weekend, so the weekday iTIC averages overstate congestion.
+  // Sources: Bank of Thailand 2026 / 2027 holiday announcements (2027 list: 18 days).
+  // Coverage ends HOLIDAYS_UNTIL — extend the table each year.
+  const HOLIDAYS_UNTIL = '2027-12-31';
+  const PUBLIC_HOLIDAYS = {
+    '2026-12-05': "King Bhumibol's Birthday, National Day & Father's Day",
+    '2026-12-07': "Substitute for King Bhumibol's Birthday (5 Dec)",
+    '2026-12-10': 'Constitution Day',
+    '2026-12-31': "New Year's Eve",
+    '2027-01-01': "New Year's Day",
+    '2027-02-22': 'Substitute for Makha Bucha Day (21 Feb)',
+    '2027-04-06': 'Chakri Memorial Day',
+    '2027-04-13': 'Songkran',
+    '2027-04-14': 'Songkran',
+    '2027-04-15': 'Songkran',
+    '2027-05-03': 'Substitute for Labour Day (1 May)',
+    '2027-05-04': 'Coronation Day',
+    '2027-05-20': 'Visakha Bucha Day',
+    '2027-06-03': "Queen Suthida's Birthday",
+    '2027-07-19': 'Substitute for Asalha Bucha Day (18 Jul)',
+    '2027-07-28': "King's Birthday",
+    '2027-08-12': "Queen Mother's Birthday & Mother's Day",
+    '2027-10-13': 'King Bhumibol Memorial Day',
+    '2027-10-25': 'Substitute for Chulalongkorn Day (23 Oct)',
+    '2027-12-06': "Substitute for King Bhumibol's Birthday (5 Dec)",
+    '2027-12-10': 'Constitution Day',
+    '2027-12-31': "New Year's Eve",
+  };
+
   const BANGKOK_OFFSET_MS = 7 * 60 * 60 * 1000;
 
   // Intl formatter for Asia/Bangkok — independent of host OS/JS timezone
@@ -145,6 +176,45 @@
     const refIdx = DAYS.indexOf(ref.dayName);
     const deltaDays = (targetIdx - refIdx + 7) % 7;
     return new Date(Date.UTC(ref.year, ref.month - 1, ref.day + deltaDays, hour - 7, minute || 0, 0));
+  }
+
+  /** 'YYYY-MM-DD' of a date's Bangkok calendar day. */
+  function bangkokDateKey(date) {
+    const p = bangkokParts(date instanceof Date ? date : new Date(date));
+    return p.year + '-' + String(p.month).padStart(2, '0') + '-' + String(p.day).padStart(2, '0');
+  }
+
+  /**
+   * Thai public holiday on date's Bangkok calendar day, or null.
+   * Returns { key, name, weekday } where weekday is true for Mon–Fri (the case where the
+   * weekday iTIC averages are misleading).
+   */
+  function publicHolidayOn(date) {
+    const d = date instanceof Date ? date : new Date(date);
+    if (Number.isNaN(d.getTime())) return null;
+    const key = bangkokDateKey(d);
+    const name = PUBLIC_HOLIDAYS[key];
+    if (!name) return null;
+    const dayName = bangkokParts(d).dayName;
+    return { key, name, weekday: dayName !== 'Sat' && dayName !== 'Sun' };
+  }
+
+  /**
+   * Display text for a Longdo/iTIC incident: English when the feed provides it, Thai otherwise.
+   * Returns { title, titleTh, description } (titleTh only when it differs from title).
+   */
+  function incidentText(inc) {
+    const clean = function (s) { return String(s == null ? '' : s).replace(/\s+/g, ' ').trim(); };
+    const th = clean(inc && inc.title);
+    const en = clean(inc && inc.title_en);
+    const descEn = clean(inc && inc.description_en);
+    const descTh = clean(inc && inc.description);
+    const title = en || th;
+    return {
+      title,
+      titleTh: en && th && th !== en ? th : '',
+      description: descEn || descTh,
+    };
   }
 
   /**
@@ -1067,19 +1137,30 @@
     return String(title == null ? '' : title).toLowerCase().replace(/\s+/g, ' ').trim();
   }
 
+  function hasEnglishTitle(inc) {
+    return Boolean(inc && String(inc.title_en == null ? '' : inc.title_en).trim());
+  }
+
   /**
-   * Remove repeated reports of the same incident, keeping the first copy (order preserved).
-   * Two entries are the same incident when they share an eid, OR when they have the same
-   * title (case/whitespace-insensitive), lie within opts.maxMeters (default 50 m) of each
-   * other and started within opts.maxStartDiffMin (default 60 min) of each other (a missing
-   * start time does not block a match). Once a copy is dropped its eid is remembered too.
+   * Remove repeated reports of the same incident (order preserved). Two entries are the same
+   * incident when they share an eid, OR they lie within opts.maxMeters (default 50 m) of each
+   * other and EITHER
+   *   - have the same title (case/whitespace-insensitive) and started within
+   *     opts.maxStartDiffMin (default 60 min) — a missing start time does not block this match, or
+   *   - have the same type (icon, e.g. 'accident') and both start times are known and within
+   *     opts.maxStartDiffMin (the live feed re-posts one crash under several Thai titles).
+   * The first copy keeps its place in the list; if a later copy has an English title and the
+   * kept one does not, the later copy replaces it in that place (opts.preferEnglish: false keeps
+   * the first copy object as is, for callers that rely on object identity). Dropped eids are
+   * remembered.
    */
   function dedupeIncidents(incidents, opts) {
     if (!Array.isArray(incidents)) return [];
     const maxMeters = opts && Number.isFinite(opts.maxMeters) ? opts.maxMeters : 50;
     const maxStartMs = (opts && Number.isFinite(opts.maxStartDiffMin) ? opts.maxStartDiffMin : 60) * 60000;
+    const preferEnglish = !(opts && opts.preferEnglish === false);
     const seenIds = new Set();
-    const byTitle = new Map(); // normalized title -> kept [{ lat, lon, startMs }]
+    const seen = []; // { idx, title, icon, lat, lon, startMs } for every kept or merged report
     const kept = [];
 
     for (let i = 0; i < incidents.length; i++) {
@@ -1087,30 +1168,36 @@
       if (!inc) continue;
       const id = inc.eid != null && String(inc.eid) !== '' ? String(inc.eid) : null;
       if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
 
       const title = normalizeIncidentTitle(inc.title);
+      const icon = String(inc.icon == null ? '' : inc.icon).toLowerCase().trim();
       const lat = parseFloat(inc.latitude);
       const lon = parseFloat(inc.longitude);
       const start = parseBangkokTimestamp(inc.start);
       const startMs = start ? start.getTime() : null;
       const hasPos = Number.isFinite(lat) && Number.isFinite(lon);
 
-      let dup = false;
-      if (title && hasPos && byTitle.has(title)) {
-        dup = byTitle.get(title).some(function (k) {
+      let match = null;
+      if (hasPos) {
+        match = seen.find(function (k) {
           if (metersBetween({ lat, lon }, k) > maxMeters) return false;
-          if (startMs != null && k.startMs != null && Math.abs(startMs - k.startMs) > maxStartMs) return false;
-          return true;
-        });
+          const startsKnown = startMs != null && k.startMs != null;
+          const startsClose = !startsKnown || Math.abs(startMs - k.startMs) <= maxStartMs;
+          if (title && k.title === title && startsClose) return true;
+          return Boolean(icon) && k.icon === icon && startsKnown && startsClose;
+        }) || null;
       }
 
-      if (id) seenIds.add(id);
-      if (dup) continue;
-      kept.push(inc);
-      if (title && hasPos) {
-        if (!byTitle.has(title)) byTitle.set(title, []);
-        byTitle.get(title).push({ lat, lon, startMs });
+      const meta = { title, icon, lat, lon, startMs };
+      if (match) {
+        // Prefer the report with an English title, keeping the original position
+        if (preferEnglish && hasEnglishTitle(inc) && !hasEnglishTitle(kept[match.idx])) kept[match.idx] = inc;
+        seen.push(Object.assign(meta, { idx: match.idx }));
+        continue;
       }
+      kept.push(inc);
+      if (hasPos) seen.push(Object.assign(meta, { idx: kept.length - 1 }));
     }
     return kept;
   }
@@ -1174,8 +1261,13 @@
     VIEWBOX,
     SPEED,
     PRESETS,
+    PUBLIC_HOLIDAYS,
+    HOLIDAYS_UNTIL,
     CALIB_MATCH_METERS,
     bangkokParts,
+    bangkokDateKey,
+    publicHolidayOn,
+    incidentText,
     formatBangkokHHMM,
     formatDuration,
     calibrationBand,

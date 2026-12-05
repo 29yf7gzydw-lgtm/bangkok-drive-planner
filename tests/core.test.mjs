@@ -1072,10 +1072,12 @@ test('dedupeIncidents drops repeats by eid and by same title + same place + simi
 
   // NOT duplicates: different place (~550 m), different title, or same spot hours apart
   assert.equal(BKK.dedupeIncidents([dup(), dup({ eid: 'b', latitude: '13.7736' })]).length, 2);
-  assert.equal(BKK.dedupeIncidents([dup(), dup({ eid: 'c', title: 'Flood on Phaya Thai Rd' })]).length, 2);
+  assert.equal(BKK.dedupeIncidents([dup(), dup({ eid: 'c', title: 'Flood on Phaya Thai Rd', icon: 'flood' })]).length, 2);
   assert.equal(BKK.dedupeIncidents([dup(), dup({ eid: 'd', start: '2026-10-07 13:00:00' })]).length, 2);
-  // Untitled incidents are only merged by eid
-  assert.equal(BKK.dedupeIncidents([dup({ eid: 'e', title: '' }), dup({ eid: 'f', title: '' })]).length, 2);
+  // Untitled reports of the same type at the same spot and time are one incident (type match);
+  // without a type they are only merged by eid
+  assert.equal(BKK.dedupeIncidents([dup({ eid: 'e', title: '' }), dup({ eid: 'f', title: '' })]).length, 1);
+  assert.equal(BKK.dedupeIncidents([dup({ eid: 'e', title: '', icon: '' }), dup({ eid: 'f', title: '', icon: '' })]).length, 2);
 
   assert.deepEqual(BKK.dedupeIncidents(null), []);
   assert.deepEqual(BKK.dedupeIncidents([null, dup()]).map((i) => i.eid), ['a1']);
@@ -1155,11 +1157,12 @@ test('app: duplicate accident reports appear once in the answer card, route card
   ];
   const app = await plannedAt('2026-10-07T09:00:00+07:00', { day: 'Wed', time: '10:00', incidents: feed });
   assert.equal(app.$('answer-avoid').children.length, 1);
-  assert.match(app.$('answer-avoid').children[0].textContent, /Accident: Accident on Phaya Thai Rd/);
+  // Title already says "Accident", so no "Accident: Accident on …" prefix
+  assert.match(app.$('answer-avoid').children[0].textContent, /^⚠ Accident on Phaya Thai Rd · /);
   for (const card of app.$('route-cards').children) {
     assert.equal((card.innerHTML.match(/incident-badge/g) || []).length, 1);
   }
-  assert.match(app.$('incident-status').textContent, /1 active in Bangkok - 1 within 300 m of route/);
+  assert.match(app.$('incident-status').textContent, /1 active in Bangkok · 1 within 300 m of route/);
 });
 
 // Upgrade 2 (app)
@@ -1265,4 +1268,236 @@ test('CSS/HTML: new answer-card controls wrap on phones and the minutes box is >
   assert.match(cssRule('.gmaps-btn'), /max-width:\s*100%/);
   assert.doesNotMatch(cssRule('.gmaps-btn'), /white-space:\s*nowrap/);
   assert.match(cssRule('.calib-note'), /overflow-wrap:\s*anywhere/);
+});
+
+// ---------- Wave 6: reliability, relevant data, UX (found by driving the app in real Firefox) ----------
+
+test('dedupeIncidents merges one crash re-posted under several Thai titles, preferring the English report', () => {
+  // Shape copied from the live Longdo feed (4 Dec 2026): one Bang Chalong crash, 4 reports
+  const at = (eid, title, start, over) => Object.assign({
+    eid, title, title_en: '', icon: 'accident', latitude: '13.6230007', longitude: '100.7495185', start,
+    stop: '2026-12-04 16:23:00',
+  }, over);
+  const feed = [
+    at('995811', 'อุบัติเหตุ ', '2026-12-04 15:23:00'),
+    at('995810', 'อุบัติเหตุ บางบ่อ', '2026-12-04 15:17:00'),
+    at('995809', 'อุบัติเหตุ บางบ่อ', '2026-12-04 15:17:00', { title_en: 'Accident at Bang Chalong', latitude: '13.623000315525', longitude: '100.74951857328' }),
+    at('995808', 'อุบัติเหตุ คลองนิยมยาตรา', '2026-12-04 15:15:00', { title_en: 'Accident at Bang Chalong' }),
+  ];
+  const out = BKK.dedupeIncidents(feed);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].eid, '995809', 'the first report with an English title takes the first slot');
+
+  // Identity-preserving mode keeps the first object
+  assert.equal(BKK.dedupeIncidents(feed, { preferEnglish: false })[0].eid, '995811');
+
+  // NOT merged: different type at the same spot, or same type with an unknown start time
+  assert.equal(BKK.dedupeIncidents([feed[0], at('x1', 'เพลิงไหม้', '2026-12-04 15:20:00', { icon: 'fire' })]).length, 2);
+  assert.equal(BKK.dedupeIncidents([feed[0], at('x2', 'อุบัติเหตุ อื่น', '')]).length, 2);
+});
+
+test('incidentText prefers the feed\'s English title/description and keeps the Thai title as secondary', () => {
+  const t = BKK.incidentText({ title: 'ถนนปิด  สะพานข้ามแยกราชเทวี', title_en: 'Road Closed at Ratchathewi Overpass', description: 'ไทย', description_en: ' Closed\r\n until 2028 ' });
+  assert.deepEqual(t, { title: 'Road Closed at Ratchathewi Overpass', titleTh: 'ถนนปิด สะพานข้ามแยกราชเทวี', description: 'Closed until 2028' });
+  assert.deepEqual(BKK.incidentText({ title: 'อุบัติเหตุ บางบ่อ', title_en: '', description: 'รถชน' }), { title: 'อุบัติเหตุ บางบ่อ', titleTh: '', description: 'รถชน' });
+  assert.deepEqual(BKK.incidentText(null), { title: '', titleTh: '', description: '' });
+});
+
+test('publicHolidayOn uses the Bangkok calendar day and flags weekday holidays', () => {
+  const mon7 = BKK.publicHolidayOn(new Date('2026-12-07T10:00:00+07:00'));
+  assert.equal(mon7.key, '2026-12-07');
+  assert.equal(mon7.weekday, true);
+  assert.match(mon7.name, /Substitute/);
+  assert.equal(BKK.publicHolidayOn(new Date('2026-12-05T10:00:00+07:00')).weekday, false, 'Sat 5 Dec');
+  assert.equal(BKK.publicHolidayOn(new Date('2026-12-08T10:00:00+07:00')), null);
+  // 17:30 UTC on 6 Dec is already 00:30 on Mon 7 Dec in Bangkok
+  assert.equal(BKK.publicHolidayOn(new Date('2026-12-06T17:30:00Z')).key, '2026-12-07');
+  assert.equal(BKK.publicHolidayOn('not a date'), null);
+  // Table sanity: real calendar dates, none past the stated coverage, weekday holidays are Mon–Fri
+  Object.keys(BKK.PUBLIC_HOLIDAYS).forEach((k) => {
+    const d = BKK.parseBangkokTimestamp(k + ' 12:00:00');
+    assert.ok(d, k);
+    assert.ok(k <= BKK.HOLIDAYS_UNTIL, k);
+  });
+  assert.equal(BKK.publicHolidayOn(new Date('2027-07-19T12:00:00+07:00')).weekday, true, 'Asalha Bucha substitute Mon');
+});
+
+test('app: a weekday public holiday shows a note with the Sunday-traffic estimate and a marked day chip', async () => {
+  // Today Sat 5 Dec 2026 -> "Mon" chip is Mon 7 Dec (substitute holiday)
+  const app = await plannedAt('2026-12-05T09:00:00+07:00', { day: 'Mon', time: '08:00' });
+  const note = app.$('holiday-note');
+  assert.equal(note.classList.contains('hidden'), false);
+  assert.match(note.textContent, /^Mon 7 Dec is a public holiday: Substitute for King Bhumibol's Birthday \(5 Dec\)\./);
+  // 5 km Sunday 08:00 at 23.2 km/h = 12.9 min
+  assert.match(note.textContent, /With Sunday traffic at the same time: ≈ 13 min\./);
+  const mon = app.$('day-chips').children.find((c) => c.dataset.day === 'Mon');
+  assert.ok(mon.classList.contains('is-holiday'));
+  assert.match(mon.title, /Mon 7 Dec — public holiday/);
+  assert.ok(!app.$('day-chips').children.find((c) => c.dataset.day === 'Tue').classList.contains('is-holiday'));
+
+  app.setDay('Tue');
+  assert.ok(note.classList.contains('hidden'));
+});
+
+test('app: a hung OSRM server times out with a clear message and a working Retry (button never stuck)', async () => {
+  let hang = true;
+  const app = bootApp({
+    timeScale: 0.001, // 15 s timeout -> 15 ms
+    fetch: async (url) => {
+      if (url.includes('router.project-osrm.org')) {
+        if (hang) return new Promise(() => {});
+        return osrmResponse([osrmRoute(5000, 600, 'Road A')]);
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    },
+  });
+  app.pickSaved('from', 0);
+  app.pickSaved('to', 2);
+  app.submit();
+  assert.equal(app.$('plan-btn').disabled, true);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(app.$('plan-btn').disabled, false);
+  assert.equal(app.$('plan-btn').textContent, 'Plan drive');
+  assert.match(app.$('form-error').textContent, /did not answer within 15 s/);
+
+  hang = false;
+  app.$('form-error').children.find((c) => c.textContent === 'Retry').click();
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(app.$('form-error').classList.contains('hidden'));
+  assert.equal(app.$('answer-section').classList.contains('hidden'), false);
+});
+
+test('app: OSRM "busy" (HTTP 429) is retried once automatically; offline gets its own message', async () => {
+  let calls = 0;
+  const app = bootApp({
+    timeScale: 0.001,
+    fetch: async (url) => {
+      if (url.includes('router.project-osrm.org')) {
+        calls++;
+        if (calls === 1) return { ok: false, status: 429, json: async () => ({}) };
+        return osrmResponse([osrmRoute(5000, 600, 'Road A')]);
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    },
+  });
+  app.pickSaved('from', 0);
+  app.pickSaved('to', 2);
+  app.submit();
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(calls, 2);
+  assert.equal(app.$('answer-section').classList.contains('hidden'), false);
+
+  const offline = bootApp({ online: false, fetch: async () => { throw new TypeError('NetworkError'); } });
+  offline.pickSaved('from', 0);
+  offline.pickSaved('to', 2);
+  offline.submit();
+  await settle();
+  assert.match(offline.$('form-error').textContent, /You are offline/);
+});
+
+test('app: a failed incident refresh keeps the last good feed and says how old it is', async () => {
+  let fail = false;
+  const feed = [dup({ title_en: 'Accident on Phaya Thai Rd (EN)' })];
+  const app = bootApp({
+    now: new Date('2026-10-07T09:00:00+07:00'),
+    fetch: async (url) => {
+      if (url.includes('router.project-osrm.org')) return osrmResponse([osrmRoute(5000, 600, 'Road A')]);
+      if (fail) throw new TypeError('NetworkError');
+      return { ok: true, status: 200, json: async () => feed };
+    },
+  });
+  await settle();
+  assert.match(app.$('incident-status').textContent, /1 active in Bangkok/);
+  fail = true;
+  app.intervals.find((i) => i.ms === 5 * 60 * 1000).fn();
+  await settle();
+  assert.match(app.$('incident-status').textContent, /Could not refresh incidents \(feed unavailable\) — showing 09:00 data/);
+
+  // Coming back to the tab refreshes again; success clears the error
+  fail = false;
+  app.ctx.Date.now = () => new Date('2026-10-07T09:10:00+07:00').getTime();
+  app.fireDocument('visibilitychange');
+  await settle();
+  assert.match(app.$('incident-status').textContent, /^Incidents updated 09:00 · 1 active in Bangkok/);
+});
+
+test('app: route warnings use the English title, show distance from the route, and the last trip is restored', async () => {
+  const feed = [dup({ title: 'อุบัติเหตุ ถนนพญาไท', title_en: 'Accident on Phaya Thai Rd (EN)' })];
+  const app = await plannedAt('2026-10-07T09:00:00+07:00', { day: 'Wed', time: '10:00', incidents: feed });
+  const line = app.$('answer-avoid').children[0];
+  assert.match(line.textContent, /^⚠ Accident on Phaya Thai Rd \(EN\) · \d+ m from route/);
+  assert.ok(line.children.some((c) => c.textContent === 'Show on map'));
+  for (const card of app.$('route-cards').children) assert.match(card.innerHTML, /⚠ Accident on Phaya Thai Rd \(EN\)/);
+  // A Thai-only title that does not start with the type keeps the type label
+  const thai = await plannedAt('2026-10-07T09:00:00+07:00', { day: 'Wed', time: '10:00', incidents: [dup({ title: 'อุบัติเหตุ ถนนพญาไท' })] });
+  assert.match(thai.$('answer-avoid').children[0].textContent, /^⚠ Accident: อุบัติเหตุ ถนนพญาไท · /);
+
+  // Saved for the next visit, and a new visit re-plans it without any input
+  const saved = JSON.parse(app.store.get('bkkdp.lastTrip'));
+  assert.equal(saved.from.name, BKK.PRESETS[0].name);
+  assert.equal(saved.to.name, BKK.PRESETS[2].name);
+  const next = bootApp({
+    now: new Date('2026-10-07T09:00:00+07:00'),
+    storage: { 'bkkdp.lastTrip': app.store.get('bkkdp.lastTrip') },
+    fetch: routesFetch([osrmRoute(5000, 600, 'Road A')]),
+  });
+  await settle();
+  assert.equal(next.$('from-input').value, BKK.PRESETS[0].name);
+  assert.equal(next.$('answer-section').classList.contains('hidden'), false);
+
+  // Corrupt storage is ignored
+  const junk = bootApp({ storage: { 'bkkdp.lastTrip': '{"from":1}' } });
+  await settle();
+  assert.equal(junk.$('from-input').value, '');
+});
+
+test('app: map tiles are chosen by protocol (OSM refuses file:// pages; CARTO needs a key)', () => {
+  const tileUrl = (protocol) => bootApp({ protocol }).tileLayers().map((l) => l.url);
+  assert.deepEqual(tileUrl('file:'), ['https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png']);
+  assert.deepEqual(tileUrl('https:'), ['https://tile.openstreetmap.org/{z}/{x}/{y}.png']);
+  assert.deepEqual(tileUrl('http:'), ['https://tile.openstreetmap.org/{z}/{x}/{y}.png']);
+  const app = fs.readFileSync(path.resolve(__dirname, '../app.js'), 'utf8');
+  assert.doesNotMatch(app, /cartocdn/);
+});
+
+test('CSS/HTML: Leaflet has a CDN fallback, chart text is readable', () => {
+  const app = fs.readFileSync(path.resolve(__dirname, '../app.js'), 'utf8');
+  const html = fs.readFileSync(path.resolve(__dirname, '../index.html'), 'utf8');
+  assert.match(html, /window\.L \|\| document\.write\('<script src="https:\/\/cdn\.jsdelivr\.net\/npm\/leaflet@1\.9\.4\/dist\/leaflet\.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS\+qpjv2JkIHNVcuOrM\+YHwZOmJGBXI00mdUXEq65HTH"/);
+  assert.match(app, /const W = 420;/);
+  assert.doesNotMatch(app, /font-size="10"/);
+});
+
+test('app: changing a place while OSRM is still answering cancels the old plan (found in Firefox)', async () => {
+  // Reopening restores the last trip and plans it; picking new places during that request used to
+  // hit a disabled "Plan drive" button (click lost) and the old answer arrived for stale places.
+  let release;
+  const slow = new Promise((r) => { release = r; });
+  const urls = [];
+  const app = bootApp({
+    storage: { 'bkkdp.lastTrip': JSON.stringify({ from: BKK.PRESETS[0], to: BKK.PRESETS[2] }) },
+    fetch: async (url) => {
+      if (!url.includes('router.project-osrm.org')) return { ok: true, status: 200, json: async () => [] };
+      urls.push(url);
+      if (urls.length === 1) { await slow; }
+      return osrmResponse([osrmRoute(5000, 600, 'Road A')]);
+    },
+  });
+  await settle();
+  assert.equal(app.$('plan-btn').disabled, true, 'restored trip is being planned');
+
+  app.pickSaved('from', 1); // Ran Mon
+  assert.equal(app.$('plan-btn').disabled, false, 'button usable again');
+  app.submit();
+  await settle();
+  assert.equal(urls.length, 2);
+  assert.ok(urls[1].includes('/driving/' + BKK.PRESETS[1].lon + ','), urls[1]);
+  assert.equal(app.$('answer-section').classList.contains('hidden'), false);
+  const answer = app.$('answer-time').textContent;
+
+  release(); // the stale first request finally answers
+  await settle();
+  assert.equal(app.$('from-input').value, BKK.PRESETS[1].name);
+  assert.equal(app.$('answer-time').textContent, answer);
+  assert.equal(app.$('plan-btn').disabled, false);
 });

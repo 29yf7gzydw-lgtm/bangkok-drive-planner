@@ -8,13 +8,31 @@ A static, zero-build web app that helps Bangkok drivers answer:
 
 Double-click `index.html` in your file explorer (works directly over `file://`, no server, no build step, no API keys).
 
-To run the unit tests (requires Node.js 18+):
+Or serve it over http (e.g. GitHub Pages, or locally with `node tests/static-server.mjs 8080` → <http://127.0.0.1:8080/index.html>).
+
+**Map tiles depend on how the page is opened.** OpenStreetMap's own tile server refuses pages opened from disk (they send no `Referer`), so over `file://` the map uses OpenStreetMap France's Humanitarian (HOT) style; over http(s) it uses the standard OpenStreetMap tiles. (CARTO basemaps are not used: they now require an API key.)
+
+The last planned From/To is remembered (`localStorage` key `bkkdp.lastTrip`) and re-planned when you reopen the page.
+
+## Tests and debugging
+
+Unit + app tests (Node.js 18+, no network):
 
 ```bash
 node --test
 # or explicitly:
 node --test tests/core.test.mjs
 ```
+
+End-to-end checks in a real headless Firefox against the live services (needs Firefox and internet, ~1 min):
+
+```bash
+node tests/firefox-e2e.mjs            # add --headed to watch, --shots DIR for screenshots
+```
+
+It drives Firefox through its built-in WebDriver BiDi remote agent (`tests/firefox-bidi.mjs`, no extra packages) and checks that map tiles really render (not "Access blocked" / watermark tiles), there are no console errors, the page does not scroll sideways on a 390 px phone, a hung routing server times out cleanly, and over http the standard OSM tiles load. Set `FIREFOX_BIN` if Firefox is not in its default location.
+
+To step through the code in VS Code, install **Debugger for Firefox** (`firefox-devtools.vscode-firefox-debug`) and press F5: `.vscode/launch.json` has *Firefox: open index.html (file://)* and *Firefox: serve on localhost* (starts `tests/static-server.mjs` first).
 
 *(Note: on Node.js 24, passing a trailing slash like `node --test tests/` fails because Node treats it as a module specifier; use `node --test` or `node --test tests/core.test.mjs`.)*
 
@@ -34,7 +52,8 @@ node --test tests/core.test.mjs
   - **Mixed (e.g., Bangkok → Hua Hin)**: Uses iTIC average speeds for the Bangkok leg plus OSRM empty-road time for the outside-Bangkok leg, showing both parts separately. **Go now or wait?**, **Best time to leave**, and the **Week at a glance** heatmap apply to the Bangkok part only.
   - **All outside Bangkok**: Shows OSRM empty-road time only with no congestion band and hides the Bangkok-only cards (wait advisor, departure curve, and heatmap).
 - **Empty-road time (OSRM)**: Free-flow driving time estimated by OpenStreetMap Routing Machine (OSRM), without congestion. Because iTIC speeds are city-wide means, alternative routes inside Bangkok differ only by distance and active incidents.
-- **Avoid warnings**: Active nationwide incidents from the live Longdo / iTIC event feed (`start ≤ departure ≤ stop`) within 300 m of the full route polyline. Before a route is planned, the map shows active Greater Bangkok incidents only.
+- **Avoid warnings**: Active nationwide incidents from the live Longdo / iTIC event feed (`start ≤ departure ≤ stop`) within 300 m of the full route polyline, with the distance from the route and a **Show on map** button. Titles and descriptions are shown in English when the feed provides `title_en` / `description_en`, otherwise in Thai. Repeat reports of one incident are merged (same ID; or within 50 m and started within 60 min with the same title or the same type). Before a route is planned, the map shows active Greater Bangkok incidents only. The feed refreshes every 5 minutes, when you return to the tab, and when the connection comes back; if a refresh fails the last good data stays on the map and the status line says how old it is.
+- **Public holidays**: Day chips show the date of each day (the next such weekday) and a red dot on Thai public holidays. On a weekday holiday the answer card warns that the weekday averages likely overstate traffic and shows the estimate with Sunday traffic at the same time. Holiday table: Bank of Thailand 2026/2027 holiday lists (incl. substitution days), in `core.js` (`PUBLIC_HOLIDAYS`), valid through 31 Dec 2027 — extend it each year.
 - **Best time to leave**: Predicted trip duration for every departure hour `05:00–23:00` on the chosen weekday, with the full numeric table directly below the chart.
 - **Week at a glance**: Full 7-day × 19-hour iTIC speed table (`km/h`), with Saturday's `11:00–16:00` midday crunch highlighted. Click any cell to re-plan immediately without a new OSRM request.
 
@@ -42,7 +61,8 @@ node --test tests/core.test.mjs
 
 - **Not live speeds, not road-specific**: Speeds come from the October 2026 iTIC monthly average across 1,498 Bangkok segments. Live speed feeds (`traffic.longdo.com/api/feed/*`) require membership and are not used. Use the **Live traffic map ↗** button to check real-time road conditions on Longdo Traffic.
 - **Data window is 05:00–23:00 only**: Hours `00:00–04:59` have no iTIC data. Trips starting in or crossing into `00:00–04:59` display `"No iTIC data for 00:00–04:59"` and show only the OSRM empty-road time—never extrapolated.
-- **Nominatim search**: Runs only on submit (`Enter` or 🔍), throttled to at most 1 request/second. Searches inside Greater Bangkok first; if 0 results are returned, automatically repeats the search Thailand-wide (`countrycodes=th`) and tags those results `"outside Bangkok"`.
+- **Nominatim search**: Runs only on submit (`Enter` or 🔍), throttled to at most 1 request/second, English names preferred (`accept-language=en,th`). Searches inside Greater Bangkok first; if 0 results are returned, automatically repeats the search Thailand-wide (`countrycodes=th`) and tags those results `"outside Bangkok"`.
+- **Network timeouts**: routing (OSRM) 15 s, place search 10 s, incident feed 15 s. A busy OSRM answer (HTTP 429/502/503/504) is retried once automatically; a timeout or offline error shows a specific message with **Retry**. Leaflet loads from unpkg, falling back to jsDelivr (same file, same integrity hash).
 - **Saved places**: Stored locally in browser `localStorage` under key `bkkdp.places`. Only the three verified presets from the brief are built in.
 
 ## Preset coordinates & sources
@@ -59,4 +79,5 @@ node --test tests/core.test.mjs
 - **Longdo / iTIC Live Incidents**: [event.longdo.com/feed/json](https://event.longdo.com/feed/json)
 - **Live Traffic Map**: [traffic.longdo.com](https://traffic.longdo.com)
 - **Routing**: [OSRM](https://project-osrm.org) (`router.project-osrm.org`)
-- **Map Tiles & Geocoding**: [OpenStreetMap](https://www.openstreetmap.org/copyright) / Nominatim, rendered with [Leaflet 1.9.4](https://leafletjs.com)
+- **Map Tiles & Geocoding**: [OpenStreetMap](https://www.openstreetmap.org/copyright) / Nominatim; over `file://` tiles by [Humanitarian OpenStreetMap Team](https://www.hotosm.org/) hosted by [OpenStreetMap France](https://openstreetmap.fr/); rendered with [Leaflet 1.9.4](https://leafletjs.com)
+- **Public holidays**: Bank of Thailand financial-institution holiday announcements for 2026 and 2027

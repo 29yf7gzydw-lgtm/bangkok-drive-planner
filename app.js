@@ -9,16 +9,58 @@
 
   const STORAGE_KEY = 'bkkdp.places';
   const CALIB_STORAGE_KEY = 'bkkdp.calibration';
+  const LAST_TRIP_KEY = 'bkkdp.lastTrip';
+  // accept-language=en: English names where OSM has them (UI is English); Thai otherwise
   const NOMINATIM_BKK_URL =
-    'https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=th&viewbox=100.30,14.10,100.95,13.45&bounded=1&limit=5&q=';
+    'https://nominatim.openstreetmap.org/search?format=jsonv2&accept-language=en,th&countrycodes=th&viewbox=100.30,14.10,100.95,13.45&bounded=1&limit=5&q=';
   const NOMINATIM_TH_URL =
-    'https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=th&limit=5&q=';
+    'https://nominatim.openstreetmap.org/search?format=jsonv2&accept-language=en,th&countrycodes=th&limit=5&q=';
   const OSRM_BASE = 'https://router.project-osrm.org/route/v1/driving/';
   const LONGDO_EVENTS_URL = 'https://event.longdo.com/feed/json';
   const ROUTE_INCIDENT_RADIUS_M = 300;
 
+  // Network timeouts: the public OSRM demo server sometimes never answers, which used to leave
+  // the Plan button stuck on "Finding routes…" forever.
+  const OSRM_TIMEOUT_MS = 15000;
+  const NOMINATIM_TIMEOUT_MS = 10000;
+  const INCIDENTS_TIMEOUT_MS = 15000;
+  const OSRM_RETRY_DELAY_MS = 1200;
+  const INCIDENTS_STALE_MS = 15 * 60 * 1000;
+
+  // Map tiles, chosen by how the page is opened (checked in real Firefox):
+  //  - tile.openstreetmap.org needs a Referer, so it serves only "Access blocked" tiles to pages
+  //    opened from disk (file://, which sends none). Over http(s) it is the standard choice.
+  //  - CARTO basemaps now watermark every tile "API KEY REQUIRED" (file:// and http alike).
+  //  - OpenStreetMap France's Humanitarian (HOT) tiles render from file:// and http(s).
+  // If the first set keeps failing to load, the next one is used.
+  const TILE_ATTRIBUTION =
+    '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors';
+  const TILE_SETS = {
+    osm: {
+      url: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      attribution: TILE_ATTRIBUTION,
+      subdomains: 'abc',
+      maxZoom: 19,
+    },
+    hot: {
+      url: 'https://{s}.tile.openstreetmap.fr/hot/{z}/{x}/{y}.png',
+      attribution: TILE_ATTRIBUTION +
+        ', tiles style by <a href="https://www.hotosm.org/">Humanitarian OpenStreetMap Team</a>' +
+        ' hosted by <a href="https://openstreetmap.fr/">OpenStreetMap France</a>',
+      subdomains: 'abc',
+      maxZoom: 19,
+    },
+  };
+  const TILE_FAIL_LIMIT = 8; // tile errors before any tile loads -> switch to the next set
+
+  function tileSetOrder() {
+    const proto = typeof location !== 'undefined' && location ? location.protocol : 'file:';
+    return proto === 'http:' || proto === 'https:' ? ['osm', 'hot'] : ['hot', 'osm'];
+  }
+
   const INCIDENT_TYPES = {
     accident: { label: 'Accident', code: '!', cls: 'inc-accident' },
+    fire: { label: 'Fire', code: 'F', cls: 'inc-fire' },
     flood: { label: 'Flood', code: '~', cls: 'inc-flood' },
     diversion: { label: 'Diversion', code: 'D', cls: 'inc-diversion' },
     roadclosed: { label: 'Road closed', code: 'X', cls: 'inc-roadclosed' },
@@ -86,6 +128,7 @@
     answerVerdict: document.getElementById('answer-verdict'),
     answerOsrm: document.getElementById('answer-osrm'),
     answerAvoid: document.getElementById('answer-avoid'),
+    holidayNote: document.getElementById('holiday-note'),
     answerBasis: document.getElementById('answer-basis'),
     answerGmaps: document.getElementById('answer-gmaps'),
     calibNote: document.getElementById('calib-note'),
@@ -122,6 +165,7 @@
 
     incidentStatus: document.getElementById('incident-status'),
     pickBanner: document.getElementById('pick-banner'),
+    map: document.getElementById('map'),
   };
 
   // Leaflet map objects
@@ -144,6 +188,49 @@
 
   function pad2(n) {
     return String(n).padStart(2, '0');
+  }
+
+  function delay(ms) {
+    return new Promise(function (r) { setTimeout(r, ms); });
+  }
+
+  /**
+   * fetch() that gives up after timeoutMs. Rejects with err.isTimeout = true on timeout and
+   * err.status = N for an HTTP error; resolves with the parsed JSON body.
+   */
+  function fetchJson(url, timeoutMs, init) {
+    const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    const opts = Object.assign({}, init || {});
+    if (ctrl) opts.signal = ctrl.signal;
+    let timer = null;
+    const timeout = new Promise(function (_, reject) {
+      timer = setTimeout(function () {
+        if (ctrl) ctrl.abort();
+        const err = new Error('Timed out after ' + Math.round(timeoutMs / 1000) + ' s');
+        err.isTimeout = true;
+        reject(err);
+      }, timeoutMs);
+    });
+    const request = fetch(url, opts).then(function (res) {
+      if (!res.ok) {
+        const err = new Error('HTTP ' + res.status);
+        err.status = res.status;
+        throw err;
+      }
+      return res.json();
+    });
+    return Promise.race([request, timeout]).finally(function () { clearTimeout(timer); });
+  }
+
+  // Busy / overloaded server answers worth one quick automatic retry. Not timeouts (the user
+  // already waited 15 s; they get a Retry button) and not offline errors.
+  function isRetryable(err) {
+    return Boolean(err) && (err.status === 429 || err.status === 502 ||
+      err.status === 503 || err.status === 504);
+  }
+
+  function isOnline() {
+    return !(typeof navigator !== 'undefined' && navigator && navigator.onLine === false);
   }
 
   function fmtHHMM(partsOrDate, roundToMinute) {
@@ -178,7 +265,35 @@
     if (p.year === nowP.year && p.month === nowP.month && p.day === nowP.day) {
       return 'until ' + pad2(p.hour) + ':' + pad2(p.minute);
     }
-    return 'until ' + p.day + ' ' + months[p.month - 1];
+    // Long road works run for years ("until 30 Apr" hid that it means 2028)
+    return 'until ' + p.day + ' ' + months[p.month - 1] + (p.year !== nowP.year ? ' ' + p.year : '');
+  }
+
+  function fmtMeters(m) {
+    return m >= 1000 ? (m / 1000).toFixed(1) + ' km' : Math.round(m / 10) * 10 + ' m';
+  }
+
+  // "Road closed: Road Closed at X" -> "Road Closed at X"; "Accident: Bang Na" stays as is
+  function incidentHeadline(inc) {
+    const label = incidentMeta(inc).label;
+    const title = BKK.incidentText(inc).title;
+    if (!title) return label;
+    return title.toLowerCase().indexOf(label.toLowerCase()) === 0 ? title : label + ': ' + title;
+  }
+
+  function incidentPopupHtml(inc) {
+    const txt = BKK.incidentText(inc);
+    const until = formatUntil(inc.stop);
+    return (
+      '<div class="inc-popup">' +
+      '<div class="inc-popup-title">' + escapeHtml(incidentHeadline(inc)) + '</div>' +
+      (txt.titleTh ? '<div class="inc-popup-th" lang="th">' + escapeHtml(txt.titleTh) + '</div>' : '') +
+      (txt.description ? '<div>' + escapeHtml(txt.description) + '</div>' : '') +
+      '<div class="inc-popup-meta">' +
+      'Since ' + escapeHtml(String(inc.start || '').slice(0, 16)) + (until ? ' · ' + escapeHtml(until) : ' · no end time') +
+      '<br>from iTIC / Longdo events' +
+      '</div></div>'
+    );
   }
 
   function incidentMeta(inc) {
@@ -335,6 +450,7 @@
 
   function setPlace(field, place, opts) {
     const options = opts || {};
+    cancelPendingPlan();
     state[field] = place;
     const f = fieldEls(field);
     f.input.value = place ? place.name : '';
@@ -367,12 +483,11 @@
 
     map = L.map('map', { zoomControl: true }).setView([13.7563, 100.5018], 12);
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      maxZoom: 19,
-      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
-    }).addTo(map);
+    tileOrder = tileSetOrder();
+    setTileSet(0);
 
     incidentLayer = L.layerGroup().addTo(map);
+    addMapLegend();
 
     map.on('click', function (ev) {
       if (!state.pickMode) return;
@@ -383,6 +498,56 @@
       setPickMode(null);
       setPlace(field, { name: label, lat, lon }, { replan: true });
     });
+  }
+
+  let tileLayer = null;
+  let tileOrder = [];
+
+  function setTileSet(index) {
+    if (!map) return;
+    const set = TILE_SETS[tileOrder[index]];
+    if (tileLayer) map.removeLayer(tileLayer);
+    let loaded = false;
+    let failures = 0;
+    tileLayer = L.tileLayer(set.url, {
+      maxZoom: set.maxZoom,
+      subdomains: set.subdomains,
+      attribution: set.attribution,
+    });
+    tileLayer.tileSet = tileOrder[index];
+    tileLayer.on('tileload', function () { loaded = true; });
+    tileLayer.on('tileerror', function () {
+      failures++;
+      if (!loaded && failures === TILE_FAIL_LIMIT && index + 1 < tileOrder.length) {
+        setTileSet(index + 1);
+      }
+    });
+    tileLayer.addTo(map);
+    if (els.map) els.map.dataset.tiles = tileOrder[index]; // for debugging / e2e checks
+  }
+
+  function addMapLegend() {
+    if (!L.control) return;
+    // Top-right: on phones the attribution bar spans the bottom and covered a bottom-left legend
+    const legend = L.control({ position: 'topright' });
+    legend.onAdd = function () {
+      const div = L.DomUtil.create('div', 'map-legend');
+      const types = ['accident', 'fire', 'flood', 'diversion', 'roadclosed', 'other'];
+      // Collapsible so it never covers much of the small phone map; open on desktop
+      div.innerHTML =
+        '<details' + (window.innerWidth >= 960 ? ' open' : '') + '><summary>Legend</summary>' +
+        '<div class="map-legend-row"><span class="legend-line legend-line-rec"></span>Recommended</div>' +
+        '<div class="map-legend-row"><span class="legend-line legend-line-alt"></span>Alternative</div>' +
+        types.map(function (k) {
+          const t = INCIDENT_TYPES[k];
+          return '<div class="map-legend-row"><span class="inc-marker inc-mini ' + t.cls + '">' +
+            t.code + '</span>' + escapeHtml(t.label) + '</div>';
+        }).join('') +
+        '</details>';
+      L.DomEvent.disableClickPropagation(div);
+      return div;
+    };
+    legend.addTo(map);
   }
 
   function updateEndpointMarker(field) {
@@ -416,6 +581,7 @@
     marker.on('dragend', function () {
       const ll = marker.getLatLng();
       const label = 'Moved (' + ll.lat.toFixed(4) + ', ' + ll.lng.toFixed(4) + ')';
+      cancelPendingPlan();
       state[field] = { name: label, lat: ll.lat, lon: ll.lng };
       fieldEls(field).input.value = label;
       marker.bindTooltip((isFrom ? 'A: ' : 'B: ') + label);
@@ -476,12 +642,17 @@
         await new Promise((r) => setTimeout(r, waitMs));
       }
       state.lastNominatimAt = Date.now();
-      const res = await fetch(url, { headers: { Accept: 'application/json' } });
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res.json();
+      return fetchJson(url, NOMINATIM_TIMEOUT_MS, { headers: { Accept: 'application/json' } });
     });
     nominatimQueue = task.catch(function () {});
     return task;
+  }
+
+  function searchErrorText(err) {
+    if (!isOnline()) return 'You are offline. Pick ⭐ a saved place or 📍 on the map.';
+    if (err && err.isTimeout) return 'Place search did not answer in time. Try again, or pick 📍 on the map.';
+    if (err && err.status === 429) return 'Place search is busy (too many requests). Wait a few seconds and try again.';
+    return 'Search failed. Check connection or pick on map.';
   }
 
   async function searchNominatim(field) {
@@ -509,9 +680,9 @@
 
       setFieldMsg(field, '');
       renderSearchResults(field, items, isThailandWide, query);
-    } catch (_) {
+    } catch (err) {
       if (searchSeq[field] !== seq) return;
-      setFieldMsg(field, 'Search failed. Check connection or pick on map.', true);
+      setFieldMsg(field, searchErrorText(err), true);
     }
   }
 
@@ -527,9 +698,9 @@
       if (searchSeq[field] !== seq) return;
       setFieldMsg(field, '');
       renderSearchResults(field, items, true, q);
-    } catch (_) {
+    } catch (err) {
       if (searchSeq[field] !== seq) return;
-      setFieldMsg(field, 'Search failed. Check connection or pick on map.', true);
+      setFieldMsg(field, searchErrorText(err), true);
     }
   }
 
@@ -719,11 +890,18 @@
 
   // ---------- Longdo Incidents ----------
 
-  async function fetchIncidents() {
+  let incidentsInFlight = null;
+
+  // Single-flight: the 5-min timer, "back online" and "tab visible again" can all fire together
+  function fetchIncidents() {
+    if (incidentsInFlight) return incidentsInFlight;
+    incidentsInFlight = loadIncidents().finally(function () { incidentsInFlight = null; });
+    return incidentsInFlight;
+  }
+
+  async function loadIncidents() {
     try {
-      const res = await fetch(LONGDO_EVENTS_URL);
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      const data = await res.json();
+      const data = await fetchJson(LONGDO_EVENTS_URL, INCIDENTS_TIMEOUT_MS);
       if (!Array.isArray(data)) throw new Error('Unexpected feed format');
       state.incidents = data;
       state.incidentsUpdatedAt = new Date();
@@ -733,10 +911,19 @@
       if (state.hasPlanned && state.from && state.to) {
         recomputeFromCache();
       }
-    } catch (_) {
-      state.incidentsError = 'Could not load Longdo incident feed.';
+    } catch (err) {
+      // Keep showing the last good feed (if any); the status line says how old it is
+      const why = !isOnline() ? 'you are offline' : err && err.isTimeout ? 'no answer' : 'feed unavailable';
+      state.incidentsError = state.incidentsUpdatedAt
+        ? 'Could not refresh incidents (' + why + ') — showing ' + fmtHHMM(state.incidentsUpdatedAt) + ' data.'
+        : 'Could not load Longdo incident feed (' + why + ').';
       renderIncidentStatus();
     }
+  }
+
+  function incidentsAreStale() {
+    return Boolean(state.incidentsUpdatedAt) &&
+      Date.now() - state.incidentsUpdatedAt.getTime() > INCIDENTS_STALE_MS;
   }
 
   function getActiveBangkokIncidents() {
@@ -773,17 +960,16 @@
 
     const updatedStr = state.incidentsUpdatedAt ? fmtHHMM(state.incidentsUpdatedAt) : '--:--';
     const activeBkk = getActiveBangkokIncidents();
+    let text = 'Incidents updated ' + updatedStr + (incidentsAreStale() ? ' (old)' : '') +
+      ' · ' + activeBkk.length + ' active in Bangkok';
     if (state.hasPlanned && state.currentRoutes.length > 0) {
-      const routeIncs = getPlannedRouteIncidents();
-      els.incidentStatus.textContent =
-        'Incidents updated ' + updatedStr + ' · ' +
-        activeBkk.length + ' active in Bangkok - ' + routeIncs.length + ' within 300 m of route';
-      return;
+      text += ' · ' + getPlannedRouteIncidents().length + ' within 300 m of route';
     }
-
-    els.incidentStatus.textContent =
-      'Incidents updated ' + updatedStr + ' · ' + activeBkk.length + ' active in Bangkok';
+    els.incidentStatus.textContent = text;
+    els.incidentStatus.classList.toggle('is-stale', incidentsAreStale());
   }
+
+  let incidentMarkers = new Map(); // eid -> Leaflet marker (for "Show on map")
 
   function addIncidentMarker(inc, opacity, zIndexOffset) {
     const lat = parseFloat(inc.latitude);
@@ -797,31 +983,45 @@
       iconAnchor: [13, 13],
     });
 
-    const popupHtml =
-      '<div class="inc-popup">' +
-      '<div class="inc-popup-title">' + escapeHtml(meta.label) + ': ' + escapeHtml(inc.title || '') + '</div>' +
-      '<div>' + escapeHtml(inc.description || '') + '</div>' +
-      '<div class="inc-popup-meta">' +
-      escapeHtml(inc.start || '') + ' – ' + escapeHtml(inc.stop || '') + '<br>' +
-      'from iTIC / Longdo events' +
-      '</div></div>';
+    const marker = L.marker([lat, lon], { icon, opacity, zIndexOffset, title: meta.label + ': ' + BKK.incidentText(inc).title })
+      .bindPopup(incidentPopupHtml(inc))
+      .addTo(incidentLayer);
+    if (inc.eid != null) incidentMarkers.set(String(inc.eid), marker);
+  }
 
-    L.marker([lat, lon], { icon, opacity, zIndexOffset }).bindPopup(popupHtml).addTo(incidentLayer);
+  // Centre the map on an incident and open its popup (from the answer card's warning list)
+  function showIncidentOnMap(inc) {
+    if (!map) return;
+    const lat = parseFloat(inc.latitude);
+    const lon = parseFloat(inc.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    if (window.innerWidth < 960) {
+      document.getElementById('map').scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    map.setView([lat, lon], Math.max(map.getZoom ? map.getZoom() : 15, 15));
+    const marker = inc.eid != null ? incidentMarkers.get(String(inc.eid)) : null;
+    if (marker && marker.openPopup) {
+      marker.openPopup();
+    } else if (L.popup) {
+      L.popup().setLatLng([lat, lon]).setContent(incidentPopupHtml(inc)).openOn(map);
+    }
   }
 
   function renderIncidentLayer() {
     if (!map || !incidentLayer || typeof L === 'undefined') return;
     incidentLayer.clearLayers();
+    incidentMarkers = new Map();
 
     const activeBkk = getActiveBangkokIncidents();
 
     if (state.hasPlanned && state.currentRoutes.length > 0) {
       // Keep every active Bangkok-area incident visible at 0.45 opacity,
       // and show incidents within 300 m of the route at full opacity on top.
-      // Route copies come first, so a background duplicate of an on-route incident is dropped.
+      // Route copies come first, so a background duplicate of an on-route incident is dropped
+      // (preferEnglish: false so the route copy object itself is kept for the identity check).
       const routeIncs = getPlannedRouteIncidents();
       const onRoute = new Set(routeIncs);
-      BKK.dedupeIncidents(routeIncs.concat(activeBkk)).forEach(function (inc) {
+      BKK.dedupeIncidents(routeIncs.concat(activeBkk), { preferEnglish: false }).forEach(function (inc) {
         if (onRoute.has(inc)) addIncidentMarker(inc, 1, 600);
         else addIncidentMarker(inc, 0.45, 0);
       });
@@ -855,6 +1055,17 @@
   }
 
   let planSeq = 0;
+  let quietPlan = false; // the automatic re-plan of the last trip on page load: don't scroll
+
+  // From/To changed while OSRM is still answering for the old places: drop that request so its
+  // late answer can't be shown for places no longer in the inputs, and re-enable "Plan drive"
+  // (a disabled button silently swallowed the user's click).
+  function cancelPendingPlan() {
+    if (!els.planBtn.disabled) return;
+    planSeq++;
+    quietPlan = false;
+    setPlanBusy(false);
+  }
 
   function setPlanBusy(busy) {
     els.planBtn.disabled = busy;
@@ -899,27 +1110,91 @@
         state.from.lon + ',' + state.from.lat + ';' +
         state.to.lon + ',' + state.to.lat +
         '?alternatives=3&overview=full&geometries=geojson&steps=true';
-      const res = await fetch(url);
-      if (!res.ok) throw new Error('OSRM HTTP ' + res.status);
-      const data = await res.json();
+      let data;
+      try {
+        data = await fetchJson(url, OSRM_TIMEOUT_MS);
+      } catch (err) {
+        // The public OSRM demo server rate-limits / overloads: one quick automatic retry
+        if (!isRetryable(err) || seq !== planSeq) throw err;
+        await delay(OSRM_RETRY_DELAY_MS);
+        if (seq !== planSeq) return;
+        data = await fetchJson(url, OSRM_TIMEOUT_MS);
+      }
 
-      if (data.code !== 'Ok' || !Array.isArray(data.routes) || data.routes.length === 0) {
+      if (!data || data.code !== 'Ok' || !Array.isArray(data.routes) || data.routes.length === 0) {
         if (seq !== planSeq) return; // a newer plan superseded this one
         clearResults();
-        showFormError('No driving route found between these two points.');
+        showFormError(
+          data && data.code === 'NoSegment'
+            ? 'One of the points is too far from any road. Move the pin closer to a road.'
+            : 'No driving route found between these two points.'
+        );
         return;
       }
 
       state.routeCache.set(key, data.routes.slice(0, 3));
       if (seq !== planSeq) return;
+      if (!state.from || !state.to || routeCacheKey(state.from, state.to) !== key) return;
+      const isFirstPlan = !state.hasPlanned;
       state.hasPlanned = true;
+      saveLastTrip();
       recomputeFromCache(true);
-    } catch (_) {
+      revealAnswerOnPhone(isFirstPlan && !quietPlan);
+    } catch (err) {
       if (seq !== planSeq) return;
       clearResults();
-      showFormError('Could not fetch routes from OSRM. Please try again.', planDrive);
+      showFormError(osrmErrorText(err), planDrive);
     } finally {
-      if (seq === planSeq) setPlanBusy(false);
+      if (seq === planSeq) {
+        setPlanBusy(false);
+        quietPlan = false;
+      }
+    }
+  }
+
+  function osrmErrorText(err) {
+    if (!isOnline()) return 'You are offline — routes need a connection. Reconnect and tap Retry.';
+    if (err && err.isTimeout) return 'The routing server (OSRM) did not answer within 15 s. It is a free public server and is sometimes slow — tap Retry.';
+    if (err && err.status === 429) return 'The routing server (OSRM) is busy (too many requests). Wait a moment and tap Retry.';
+    if (err && err.status >= 500) return 'The routing server (OSRM) is having problems (HTTP ' + err.status + '). Tap Retry in a minute.';
+    return 'Could not fetch routes from OSRM. Please try again.';
+  }
+
+  // Phones show the form above the results: after the first plan, bring the answer into view
+  function revealAnswerOnPhone(isFirstPlan) {
+    if (!isFirstPlan || window.innerWidth >= 960) return;
+    if (els.answerSection.scrollIntoView) {
+      els.answerSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  // ---------- Last trip (restored on the next visit) ----------
+
+  function placeForStorage(p) {
+    return p ? { name: p.name, lat: p.lat, lon: p.lon, preset: p.preset ? true : undefined } : null;
+  }
+
+  function saveLastTrip() {
+    try {
+      window.localStorage.setItem(LAST_TRIP_KEY, JSON.stringify({
+        from: placeForStorage(state.from),
+        to: placeForStorage(state.to),
+      }));
+    } catch (_) {
+      // Ignore storage quota / private mode errors
+    }
+  }
+
+  function loadLastTrip() {
+    try {
+      const t = JSON.parse(window.localStorage.getItem(LAST_TRIP_KEY) || 'null');
+      const ok = function (p) {
+        return p && typeof p.name === 'string' && Number.isFinite(p.lat) && Number.isFinite(p.lon);
+      };
+      if (!t || !ok(t.from) || !ok(t.to)) return null;
+      return { from: t.from, to: t.to };
+    } catch (_) {
+      return null;
     }
   }
 
@@ -1266,16 +1541,32 @@
         'Empty-road time (OSRM): ' + formatDuration(rec.osrmMinutes) + '. Traffic adds ≈ ' + added + ' min.';
     }
 
-    // Active incidents on recommended route (covers the whole route)
+    renderHolidayNote(rec);
+
+    // Active incidents on the selected route (covers the whole route)
     if (rec.incidents.length > 0) {
       els.answerAvoid.innerHTML = '';
       rec.incidents.forEach(function (inc) {
         const meta = incidentMeta(inc);
         const until = formatUntil(inc.stop);
         const line = document.createElement('div');
-        line.textContent =
-          '⚠ Avoid — ' + meta.label + ': ' + (inc.title || 'Incident on route') +
-          (until ? ', ' + until : '');
+        line.className = 'avoid-item';
+        const text = document.createElement('span');
+        text.className = 'avoid-text';
+        text.textContent =
+          '⚠ ' + incidentHeadline(inc) +
+          (Number.isFinite(inc.distanceMeters) ? ' · ' + fmtMeters(inc.distanceMeters) + ' from route' : '') +
+          (until ? ' · ' + until : '');
+        line.appendChild(text);
+        if (map) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'text-btn avoid-show';
+          btn.textContent = 'Show on map';
+          btn.setAttribute('aria-label', 'Show ' + meta.label + ' on map');
+          btn.addEventListener('click', function () { showIncidentOnMap(inc); });
+          line.appendChild(btn);
+        }
         els.answerAvoid.appendChild(line);
       });
       els.answerAvoid.classList.remove('hidden');
@@ -1283,6 +1574,41 @@
       els.answerAvoid.innerHTML = '';
       els.answerAvoid.classList.add('hidden');
     }
+  }
+
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+  function fmtDayDate(date) {
+    const p = BKK.bangkokParts(date);
+    return p.dayName + ' ' + p.day + ' ' + MONTHS[p.month - 1];
+  }
+
+  // Thai public holiday on the travel day: the weekday iTIC averages overstate traffic
+  function renderHolidayNote(rec) {
+    const hol = rec.departDate ? BKK.publicHolidayOn(rec.departDate) : null;
+    if (!hol) {
+      els.holidayNote.textContent = '';
+      els.holidayNote.classList.add('hidden');
+      return;
+    }
+    let text = fmtDayDate(rec.departDate) + ' is a public holiday: ' + hol.name + '.';
+    if (!hol.weekday) {
+      text += ' Weekend traffic is already assumed.';
+    } else if (rec.tripKind !== 'outside' && rec.calc.ok) {
+      const p = BKK.bangkokParts(rec.departDate);
+      const sunDate = BKK.bangkokDateForDayTime('Sun', p.hour, p.minute, new Date());
+      const split = rec.tripKind === 'mixed' ? rec.split : { bkkKm: rec.distanceKm, outKm: 0, outEmptyMin: 0 };
+      const sun = BKK.tripEstimate(split, sunDate, { calibration: rec.calTrips });
+      text += ' Traffic is usually much lighter than a normal ' + p.dayName +
+        ', so this estimate is likely too high.';
+      if (sun.ok) {
+        text += ' With Sunday traffic at the same time: ≈ ' + formatDuration(sun.totalMinutes) + '.';
+      }
+    } else {
+      text += ' Traffic is usually much lighter than a normal ' + BKK.bangkokParts(rec.departDate).dayName + '.';
+    }
+    els.holidayNote.textContent = text;
+    els.holidayNote.classList.remove('hidden');
   }
 
   // ---------- Rendering: Go now or wait? Card ----------
@@ -1424,10 +1750,9 @@
       if (r.incidents.length > 0) {
         badgesHtml = '<div class="route-badges">' +
           r.incidents.map(function (inc) {
-            const meta = incidentMeta(inc);
             const until = formatUntil(inc.stop);
             return '<span class="incident-badge">⚠ ' +
-              escapeHtml(meta.label) + ': ' + escapeHtml(inc.title || '') +
+              escapeHtml(incidentHeadline(inc)) +
               (until ? ', ' + escapeHtml(until) : '') +
               '</span>';
           }).join('') +
@@ -1553,13 +1878,14 @@
       activeHour = BKK.bangkokParts(route.departDate).hour;
     }
 
-    // Build inline SVG bar chart
-    const W = 608;
-    const H = 205;
+    // Build inline SVG bar chart. The viewBox is close to the real on-screen width (~330–370 px)
+    // so 12-unit text renders at ~10–11 px; at the old 608-unit width labels shrank to ~6 px.
+    const W = 420;
+    const H = 210;
     const padL = 34;
-    const padR = 10;
-    const padT = 26;
-    const padB = 28;
+    const padR = 6;
+    const padT = 24;
+    const padB = 26;
     const plotW = W - padL - padR;
     const plotH = H - padT - padB;
 
@@ -1568,7 +1894,7 @@
     const yMax = Math.max(5, Math.ceil(maxVal / 5) * 5);
 
     const slotW = plotW / BKK.HOURS.length;
-    const barW = Math.max(12, slotW - 6);
+    const barW = Math.max(8, slotW - 4);
 
     const barColorVar = {
       light: 'var(--band-light-bar)',
@@ -1584,7 +1910,7 @@
     [0, Math.round(yMax / 2), yMax].forEach(function (tick) {
       const y = padT + plotH - (tick / yMax) * plotH;
       parts.push('<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="var(--border)" stroke-width="1" />');
-      parts.push('<text x="' + (padL - 5) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="10" fill="var(--text-muted)">' + tick + 'm</text>');
+      parts.push('<text x="' + (padL - 5) + '" y="' + (y + 4).toFixed(1) + '" text-anchor="end" font-size="12" fill="var(--text-muted)">' + tick + 'm</text>');
     });
 
     curve.hours.forEach(function (entry, i) {
@@ -1622,16 +1948,16 @@
         );
 
         if (isBest) {
-          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="10" font-weight="700" fill="var(--band-light-bar)">Best</text>');
+          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--band-light-bar)">Best</text>');
         } else if (isWorst) {
-          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="10" font-weight="700" fill="var(--band-severe-bar)">Worst</text>');
+          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--band-severe-bar)">Worst</text>');
         }
       } else {
-        parts.push('<text x="' + cx.toFixed(1) + '" y="' + (padT + plotH - 4).toFixed(1) + '" text-anchor="middle" font-size="10" fill="var(--text-muted)">—</text>');
+        parts.push('<text x="' + cx.toFixed(1) + '" y="' + (padT + plotH - 4).toFixed(1) + '" text-anchor="middle" font-size="12" fill="var(--text-muted)">—</text>');
       }
 
       parts.push(
-        '<text x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" font-size="10" font-weight="' + (isSel ? '800' : '500') + '" fill="' + (isSel ? 'var(--text)' : 'var(--text-muted)') + '">' + pad2(hr) + '</text>'
+        '<text x="' + cx.toFixed(1) + '" y="' + (H - 8) + '" text-anchor="middle" font-size="12" font-weight="' + (isSel ? '800' : '500') + '" fill="' + (isSel ? 'var(--text)' : 'var(--text-muted)') + '">' + pad2(hr) + '</text>'
       );
     });
 
@@ -1710,13 +2036,37 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'day-chip' + (day === state.day ? ' active' : '');
-      btn.textContent = day;
       btn.dataset.day = day;
       btn.setAttribute('aria-pressed', String(day === state.day));
       btn.addEventListener('click', function () {
         setDayAndTime(day, state.time);
       });
       els.dayChips.appendChild(btn);
+    });
+    updateDayChipDates();
+  }
+
+  // Each chip is the next such weekday (today included): show its date, and flag Thai public
+  // holidays, so "Mon" is never ambiguous and a holiday Monday is visible before planning.
+  let dayChipDateKey = null;
+
+  function updateDayChipDates() {
+    const now = new Date();
+    const todayKey = BKK.bangkokDateKey(now);
+    if (todayKey === dayChipDateKey) return;
+    dayChipDateKey = todayKey;
+    els.dayChips.querySelectorAll('.day-chip').forEach(function (chip) {
+      const day = chip.dataset.day;
+      const date = BKK.bangkokDateForDayTime(day, 12, 0, now);
+      const p = BKK.bangkokParts(date);
+      const hol = BKK.publicHolidayOn(date);
+      chip.innerHTML =
+        '<span class="day-chip-name">' + day + '</span>' +
+        '<span class="day-chip-date">' + p.day + (hol ? '<span class="day-chip-hol" aria-hidden="true">•</span>' : '') + '</span>';
+      chip.title = fmtDayDate(date) + (BKK.bangkokDateKey(date) === todayKey ? ' (today)' : '') +
+        (hol ? ' — public holiday: ' + hol.name : '');
+      chip.setAttribute('aria-label', chip.title);
+      chip.classList.toggle('is-holiday', Boolean(hol));
     });
   }
 
@@ -1763,6 +2113,7 @@
   }
 
   function refreshNowIfActive() {
+    updateDayChipDates(); // dates roll over at midnight even when "Now" is off
     if (!state.isNowTime) return;
     const nowDT = currentBangkokRoundedDayTime();
     state.day = nowDT.day;
@@ -1849,6 +2200,7 @@
       f.input.addEventListener('input', function () {
         // User edited text manually -> clear bound coords (and the map pin) until they select a result
         if (state[field] && f.input.value !== state[field].name) {
+          cancelPendingPlan();
           state[field] = null;
           updateSaveBar(field);
           updateEndpointMarker(field);
@@ -1877,6 +2229,7 @@
       const prevFromText = els.fromInput.value;
       const prevToText = els.toInput.value;
       state.from = prevTo;
+      cancelPendingPlan();
       state.to = prevFrom;
       els.fromInput.value = prevToText;
       els.toInput.value = prevFromText;
@@ -1996,13 +2349,44 @@
     });
   }
 
+  // Phones freeze background tabs: timers stop, so on return the "Now" time and the incident
+  // feed can be minutes or hours old. Catch up as soon as the page is visible / online again.
+  function wireWakeUps() {
+    document.addEventListener('visibilitychange', function () {
+      if (document.visibilityState !== 'visible') return;
+      refreshNowIfActive();
+      if (!state.incidentsUpdatedAt || Date.now() - state.incidentsUpdatedAt.getTime() > 60 * 1000) {
+        fetchIncidents();
+      }
+    });
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('online', function () {
+        fetchIncidents();
+        // A plan that failed while offline: try again now that we are back
+        if (!els.formError.classList.contains('hidden') && state.from && state.to) planDrive();
+      });
+    }
+  }
+
+  // Reopen with the last planned trip (From/To only; the time is always "Now")
+  function restoreLastTrip() {
+    const last = loadLastTrip();
+    if (!last) return;
+    setPlace('from', last.from);
+    setPlace('to', last.to);
+    quietPlan = true;
+    planDrive();
+  }
+
   // Boot
   initDefaults();
   renderDayChips();
   renderHeatmap();
   wireEvents();
+  wireWakeUps();
   initMap();
   fetchIncidents();
+  restoreLastTrip();
   window.setInterval(fetchIncidents, 5 * 60 * 1000);
   window.setInterval(refreshNowIfActive, 60 * 1000);
 })();

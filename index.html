@@ -9,6 +9,7 @@
     href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
     integrity="sha384-sHL9NAb7lN7rfvG5lfHpm643Xkcjzp4jFvuavGOndn6pjVqS6ny56CAt3nsEVT4H"
     crossorigin=""
+    onerror="this.onerror=null;this.href='https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css'"
   >
   <link rel="stylesheet" href="styles.css">
 </head>
@@ -112,6 +113,7 @@
         </div>
         <p class="answer-verdict" id="answer-verdict"></p>
         <p class="answer-osrm" id="answer-osrm"></p>
+        <p class="holiday-note hidden" id="holiday-note" role="note"></p>
         <div class="calib-note hidden" id="calib-note">
           <span class="calib-text" id="calib-text"></span>
           <button type="button" class="text-btn calib-reset" id="calib-reset">Reset</button>
@@ -216,6 +218,10 @@
     integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH"
     crossorigin=""
   ></script>
+  <script>
+    // unpkg down or blocked: load the identical file (same SRI hash) from jsDelivr
+    window.L || document.write('<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js" integrity="sha384-cxOPjt7s7Iz04uaHJceBmS+qpjv2JkIHNVcuOrM+YHwZOmJGBXI00mdUXEq65HTH" crossorigin=""><\/script>');
+  </script>
   <script src="core.js"></script>
   <script src="app.js"></script>
 </body>

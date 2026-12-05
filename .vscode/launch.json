@@ -1,0 +1,23 @@
+{
+  // Debug the app in Firefox with the "Debugger for Firefox" extension
+  // (firefox-devtools.vscode-firefox-debug): set breakpoints in app.js / core.js and press F5.
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Firefox: open index.html (file://)",
+      "type": "firefox",
+      "request": "launch",
+      "reAttach": true,
+      "file": "${workspaceFolder}/index.html"
+    },
+    {
+      "name": "Firefox: serve on localhost (standard OSM tiles)",
+      "type": "firefox",
+      "request": "launch",
+      "reAttach": true,
+      "url": "http://127.0.0.1:8080/index.html",
+      "webRoot": "${workspaceFolder}",
+      "preLaunchTask": "serve app on :8080"
+    }
+  ]
+}

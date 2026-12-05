@@ -116,3 +116,64 @@ bug back on purpose and checked that its new tests then fail.
 UI: the new buttons wrap on narrow phones (no sideways scrolling), and the minutes box is 16 px so
 iOS doesn't zoom. The test harness gained a frozen-clock option (`now`) and pre-filled storage
 (`storage`) so the app tests give the same result whatever the time of day.
+
+## Wave 6 — Tested in a real Firefox
+
+The app was driven in headless Firefox 161 (`tests/firefox-e2e.mjs`, through Firefox's built-in
+WebDriver BiDi agent). That found problems the Node fake-DOM tests could not see.
+Tests: `node --test` → **63/63 pass** (52 before + 11 new; the new ones fail on the old code).
+`node tests/firefox-e2e.mjs` → **12/12** Firefox checks pass.
+
+### Reliability
+
+1. **The map was blank when the app was opened from disk.** Opening `index.html` by double-click
+   (the README's main instruction) loads it over `file://`. That sends no `Referer`, and
+   tile.openstreetmap.org then serves only "Access blocked" tiles. *Fix:* the tile server now
+   depends on how the page is opened. Over `file://` the map uses OpenStreetMap France's HOT
+   tiles, and over http(s) the standard OSM tiles. If one set keeps failing, the other is used.
+   CARTO was tried and rejected: it watermarks every tile "API KEY REQUIRED".
+2. **A slow routing server left "Finding routes…" stuck forever.** No request had a timeout.
+   *Fix:* timeouts of 15 s for OSRM, 10 s for search and 15 s for incidents. Each failure gets
+   a specific message (timeout, busy, offline, server error) and a Retry button. A busy OSRM
+   answer (HTTP 429/5xx) is retried once automatically.
+3. **Changing From/To while a plan was loading lost the click.** The Plan button stays disabled
+   during a request, so a new choice was ignored, and the old answer could arrive for places
+   no longer in the boxes. Firefox showed this on reload, where the restored trip is already
+   loading. *Fix:* changing a place cancels the request still in flight.
+4. **Incidents.** A failed refresh now keeps the last good data and says how old it is. Data
+   older than 15 minutes is marked "(old)". The feed refreshes when you return to the tab
+   (phones freeze background timers) and when the connection comes back.
+5. **Leaflet CDN fallback.** If unpkg fails, the same files load from jsDelivr, with the same
+   integrity hashes (checked).
+
+### Relevant data
+
+6. **English incident text.** The feed has `title_en` / `description_en`, but the app only
+   showed the Thai `title`. English is now shown when the feed has it, with Thai as the
+   second line in the map popup.
+7. **Fire incidents** were labelled "Incident". They now have their own type and marker.
+8. **Duplicate reports.** The live feed listed one Bang Chalong crash 4 times under different
+   Thai titles. Reports within 50 m of each other that started within 60 min of each other
+   are now merged if they have the same type. The English report is kept when there is one.
+9. **Thai public holidays.** The day chips show dates, and holidays are marked. On a weekday
+   holiday the answer card warns that the weekday averages likely overstate traffic and
+   shows the estimate with Sunday traffic. The holiday table comes from the Bank of Thailand
+   2026/2027 lists and is valid through 2027.
+10. **End dates now show the year when it is not this year.** "Until 30 Apr" for the
+    Ratchathewi overpass closure meant 2028.
+11. **English place names in search.** Search now sends `accept-language=en,th`, so places
+    show English names when OSM has them.
+
+### UX / UI
+
+12. **Readable chart.** The best-time chart's labels rendered at about 6 px. They are now about
+    10–11 px.
+13. **Map legend** for route colours and incident markers. It is collapsed on phones.
+14. **Route warnings** show the distance from the route and have a "Show on map" button. The
+    repeated "Road closed: Road Closed at …" prefix is dropped.
+15. **The last trip is restored** when you reopen the page. On phones the page scrolls to
+    the answer after the first plan.
+16. **Debugging in VS Code:** `.vscode/launch.json` has configurations for "Debugger for
+    Firefox", one for the file and one for localhost via `tests/static-server.mjs`.
+
+Not changed: the speed model, the band thresholds, the buffer rule and the calibration maths.
