@@ -158,27 +158,58 @@
     return row[hour - 5];
   }
 
+  // Distinct traffic-band colours used in both light and dark modes.
+  // White on #ea580c is only 3.56:1 (WCAG AA requires >= 4.5:1), so Light, Moderate
+  // and Heavy use #000000 text (5.90–7.15:1) and Severe uses #ffffff (6.47:1).
+  const BANDS = {
+    light: { key: 'light', label: 'Light', color: '#16a34a', textColor: '#000000' },
+    moderate: { key: 'moderate', label: 'Moderate', color: '#ca8a04', textColor: '#000000' },
+    heavy: { key: 'heavy', label: 'Heavy', color: '#ea580c', textColor: '#000000' },
+    severe: { key: 'severe', label: 'Severe', color: '#b91c1c', textColor: '#ffffff' },
+    nodata: { key: 'nodata', label: 'No data', color: '#6b7280', textColor: '#ffffff' },
+  };
+
+  function relativeLuminance(hex) {
+    const clean = String(hex || '').trim().replace(/^#/, '');
+    if (!/^[0-9a-fA-F]{6}$/.test(clean)) return null;
+    const vals = [0, 2, 4].map(function (i) {
+      const s = parseInt(clean.slice(i, i + 2), 16) / 255;
+      return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+    });
+    return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2];
+  }
+
+  /** WCAG 2.1 contrast ratio between two 6-digit hex colours (1..21), or null if invalid. */
+  function contrastRatio(hexA, hexB) {
+    const l1 = relativeLuminance(hexA);
+    const l2 = relativeLuminance(hexB);
+    if (l1 == null || l2 == null) return null;
+    const hi = Math.max(l1, l2);
+    const lo = Math.min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+
   /**
    * Congestion band label and colour from speed (km/h).
    * >= 25: Light (green)
-   * 18–<25: Moderate (amber)
+   * 18–<25: Moderate (yellow)
    * 12–<18: Heavy (orange)
    * < 12: Severe (red)
    */
   function band(speedKmh) {
     if (speedKmh == null || !Number.isFinite(speedKmh)) {
-      return { key: 'nodata', label: 'No data', color: '#6b7280' };
+      return Object.assign({}, BANDS.nodata);
     }
     if (speedKmh >= 25) {
-      return { key: 'light', label: 'Light', color: '#16a34a' };
+      return Object.assign({}, BANDS.light);
     }
     if (speedKmh >= 18) {
-      return { key: 'moderate', label: 'Moderate', color: '#d97706' };
+      return Object.assign({}, BANDS.moderate);
     }
     if (speedKmh >= 12) {
-      return { key: 'heavy', label: 'Heavy', color: '#ea580c' };
+      return Object.assign({}, BANDS.heavy);
     }
-    return { key: 'severe', label: 'Severe', color: '#dc2626' };
+    return Object.assign({}, BANDS.severe);
   }
 
   /**
@@ -575,6 +606,182 @@
     const ll = function (p) { return p.lat.toFixed(6) + ',' + p.lon.toFixed(6); };
     return 'https://www.google.com/maps/dir/?api=1&origin=' + ll(from) +
       '&destination=' + ll(to) + '&travelmode=driving';
+  }
+
+  /** Waze navigation URL for destination coordinates (null if invalid). */
+  function wazeUrl(to) {
+    if (!isValidPoint(to)) return null;
+    return 'https://waze.com/ul?ll=' + to.lat.toFixed(6) + ',' + to.lon.toFixed(6) + '&navigate=yes';
+  }
+
+  // ---------- Search query parsing, Photon formatting, and recent places ----------
+
+  // Longest prefixes first so สถานีรถไฟฟ้า matches before สถานีรถไฟ before สถานี.
+  const STATION_PREFIX_RE = /^(?:สถานีรถไฟฟ้า|สถานีรถไฟ|สถานี|รถไฟฟ้า|airport\s*link|bts|mrt|arl|srt)\s*/i;
+  const COORDS_RE = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/;
+
+  /**
+   * Parse a place search input into { kind, q, coords? }:
+   * - 'station': starts with BTS/MRT/ARL/SRT/Airport Link/รถไฟฟ้า/สถานี/สถานีรถไฟฟ้า/สถานีรถไฟ
+   *   (case-insensitive, optional space after). Returns remaining text as q, or kind:'empty' if none.
+   * - 'coords': "lat, lon" inside Thailand (lat 5..21, lon 97..106).
+   * - 'place': anything else, trimmed with whitespace collapsed.
+   * - 'empty': blank input or station prefix with nothing after it.
+   */
+  function parseQuery(text) {
+    const cleaned = String(text == null ? '' : text)
+      .replace(/[\u200B\uFEFF]/g, '')
+      .trim()
+      .replace(/\s+/g, ' ');
+    if (!cleaned) return { kind: 'empty', q: '' };
+
+    const cm = cleaned.match(COORDS_RE);
+    if (cm) {
+      const lat = parseFloat(cm[1]);
+      const lon = parseFloat(cm[2]);
+      if (Number.isFinite(lat) && Number.isFinite(lon) && lat >= 5 && lat <= 21 && lon >= 97 && lon <= 106) {
+        return { kind: 'coords', q: cleaned, coords: { lat, lon } };
+      }
+      return { kind: 'place', q: cleaned };
+    }
+
+    if (STATION_PREFIX_RE.test(cleaned)) {
+      let rest = cleaned;
+      while (STATION_PREFIX_RE.test(rest)) {
+        rest = rest.replace(STATION_PREFIX_RE, '').trim();
+      }
+      if (!rest) return { kind: 'empty', q: '' };
+      return { kind: 'station', q: rest };
+    }
+
+    return { kind: 'place', q: cleaned };
+  }
+
+  /** Build a Photon API URL biased to Greater Bangkok, optionally filtered to rail stations. */
+  function photonUrl(q, opts) {
+    const station = Boolean(opts && opts.station);
+    return (
+      'https://photon.komoot.io/api/?q=' + encodeURIComponent(String(q || '')) +
+      (station ? '&osm_tag=railway:station' : '') +
+      '&limit=10&lat=13.75&lon=100.52&bbox=100.30,13.45,100.95,14.10'
+    );
+  }
+
+  /** Map OSM key/value to suggestion icon and short label. */
+  function photonPlaceType(osmKey, osmValue) {
+    const k = String(osmKey || '').toLowerCase();
+    const v = String(osmValue || '').toLowerCase();
+    if (k === 'railway' || k === 'public_transport' || v === 'train_station' || v === 'station') {
+      return { icon: '🚆', label: 'Station' };
+    }
+    if (v === 'mall' || v === 'department_store' || v === 'shopping_centre') {
+      return { icon: '🛍', label: 'Mall' };
+    }
+    if (v === 'hospital' || v === 'clinic' || v === 'doctors') {
+      return { icon: '🏥', label: 'Hospital' };
+    }
+    if (
+      v === 'restaurant' || v === 'cafe' || v === 'fast_food' ||
+      v === 'food_court' || v === 'bar' || v === 'pub' || v === 'bakery'
+    ) {
+      return { icon: '🍜', label: 'Food' };
+    }
+    return { icon: '📍', label: 'Place' };
+  }
+
+  /** Normalize one GeoJSON feature from Photon into a suggestion item, or null if malformed. */
+  /**
+   * Collapse duplicate place suggestions: OSM often has several features for one place
+   * (a mall's building + its shop node, a BTS station's two platforms). Two items are one
+   * when they share a name (case/space-insensitive) and type label and sit within maxMeters.
+   * Keeps the first (highest-ranked) occurrence. Pure.
+   */
+  function dedupePlaces(items, maxMeters) {
+    const radius = maxMeters == null ? 300 : maxMeters;
+    const kept = [];
+    (Array.isArray(items) ? items : []).forEach(function (it) {
+      if (!it) return;
+      const key = String(it.name || '').toLowerCase().replace(/\s+/g, ' ').trim() + '|' + (it.typeLabel || '');
+      const dup = kept.some(function (k) {
+        const kKey = String(k.name || '').toLowerCase().replace(/\s+/g, ' ').trim() + '|' + (k.typeLabel || '');
+        return kKey === key && metersBetween(k, it) <= radius;
+      });
+      if (!dup) kept.push(it);
+    });
+    return kept;
+  }
+
+  function formatPhotonFeature(feature) {
+    const coords = feature && feature.geometry && Array.isArray(feature.geometry.coordinates)
+      ? feature.geometry.coordinates
+      : null;
+    if (!coords || coords.length < 2) return null;
+    const lon = Number(coords[0]);
+    const lat = Number(coords[1]);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+    const props = (feature && feature.properties) || {};
+    const name = String(props.name || props.street || props.district || props.city || '').trim() ||
+      (lat.toFixed(4) + ', ' + lon.toFixed(4));
+    const type = photonPlaceType(props.osm_key, props.osm_value);
+
+    const subParts = [];
+    [props.street, props.district, props.city].forEach(function (part) {
+      const s = String(part || '').trim();
+      if (s && s !== name && subParts.indexOf(s) === -1) subParts.push(s);
+    });
+    const sub = subParts.length > 0
+      ? subParts.join(', ')
+      : (String(props.county || props.state || '').trim() || (lat.toFixed(4) + ', ' + lon.toFixed(4)));
+
+    return {
+      name,
+      lat,
+      lon,
+      icon: type.icon,
+      typeLabel: type.label,
+      sub,
+      outside: !isInBkkBox(lat, lon),
+    };
+  }
+
+  /** Parse recent places JSON from localStorage (bkkdp.recent). */
+  function parseRecentPlaces(raw) {
+    let data = raw;
+    if (typeof raw === 'string') {
+      try {
+        data = JSON.parse(raw);
+      } catch (_) {
+        data = null;
+      }
+    }
+    if (!Array.isArray(data)) return [];
+    const out = [];
+    for (let i = 0; i < data.length && out.length < 5; i++) {
+      const p = data[i];
+      if (p && typeof p.name === 'string' && p.name.trim() && isValidPoint(p)) {
+        out.push({ name: p.name.trim(), lat: p.lat, lon: p.lon });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Prepend a place to the recent list, de-duplicating entries within dedupeMeters (default 50 m)
+   * and keeping at most maxItems (default 5). Returns a new array.
+   */
+  function addRecentPlace(list, place, maxItems, dedupeMeters) {
+    const limit = maxItems == null ? 5 : maxItems;
+    const radius = dedupeMeters == null ? 50 : dedupeMeters;
+    const base = parseRecentPlaces(list);
+    if (!place || typeof place.name !== 'string' || !place.name.trim() || !isValidPoint(place)) {
+      return base;
+    }
+    const entry = { name: place.name.trim(), lat: place.lat, lon: place.lon };
+    const filtered = base.filter(function (p) {
+      return metersBetween(p, entry) > radius;
+    });
+    return [entry].concat(filtered).slice(0, limit);
   }
 
   /**
@@ -1174,10 +1381,12 @@
     VIEWBOX,
     SPEED,
     PRESETS,
+    BANDS,
     CALIB_MATCH_METERS,
     bangkokParts,
     formatBangkokHHMM,
     formatDuration,
+    contrastRatio,
     calibrationBand,
     calibrationBandLabel,
     parseActualMinutes,
@@ -1188,6 +1397,14 @@
     resetCalibrationCorridor,
     calibrationFactor,
     googleMapsDirUrl,
+    wazeUrl,
+    parseQuery,
+    photonUrl,
+    photonPlaceType,
+    formatPhotonFeature,
+    dedupePlaces,
+    parseRecentPlaces,
+    addRecentPlace,
     dedupeIncidents,
     parseBangkokTimestamp,
     bangkokDateForDayTime,

@@ -15,25 +15,29 @@
   --danger-border: #fca5a5;
   --danger-text: #991b1b;
 
-  /* Band colours (light mode — high contrast text on fill) */
-  --band-light-bg: #dcfce7;
-  --band-light-fg: #14532d;
+  /* Band colours (same distinct fills in light & dark mode; WCAG >= 4.5:1 text on fill) */
+  --band-light-bg: #16a34a;
+  --band-light-fg: #000000;
   --band-light-bar: #16a34a;
 
-  --band-moderate-bg: #fef3c7;
-  --band-moderate-fg: #78350f;
-  --band-moderate-bar: #d97706;
+  --band-moderate-bg: #ca8a04;
+  --band-moderate-fg: #000000;
+  --band-moderate-bar: #ca8a04;
 
-  --band-heavy-bg: #ffedd5;
-  --band-heavy-fg: #7c2d12;
+  --band-heavy-bg: #ea580c;
+  --band-heavy-fg: #000000;
   --band-heavy-bar: #ea580c;
 
-  --band-severe-bg: #fee2e2;
-  --band-severe-fg: #7f1d1d;
-  --band-severe-bar: #dc2626;
+  --band-severe-bg: #b91c1c;
+  --band-severe-fg: #ffffff;
+  --band-severe-bar: #b91c1c;
 
-  --band-nodata-bg: #e2e8f0;
-  --band-nodata-fg: #334155;
+  --band-nodata-bg: #6b7280;
+  --band-nodata-fg: #ffffff;
+
+  --crunch-text: #c2410c;
+  --chart-best-text: #15803d;
+  --chart-worst-text: #b91c1c;
 
   --ring: #0f172a;
   --shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
@@ -56,25 +60,29 @@
     --danger-border: #b91c1c;
     --danger-text: #fecaca;
 
-    /* Band colours (dark mode — readable muted fills + crisp light text) */
-    --band-light-bg: #14532d;
-    --band-light-fg: #dcfce7;
-    --band-light-bar: #22c55e;
+    /* Band colours (dark mode — keep the exact vivid fills so Moderate & Heavy stay distinct) */
+    --band-light-bg: #16a34a;
+    --band-light-fg: #000000;
+    --band-light-bar: #16a34a;
 
-    --band-moderate-bg: #78350f;
-    --band-moderate-fg: #fef3c7;
-    --band-moderate-bar: #f59e0b;
+    --band-moderate-bg: #ca8a04;
+    --band-moderate-fg: #000000;
+    --band-moderate-bar: #ca8a04;
 
-    --band-heavy-bg: #7c2d12;
-    --band-heavy-fg: #ffedd5;
-    --band-heavy-bar: #f97316;
+    --band-heavy-bg: #ea580c;
+    --band-heavy-fg: #000000;
+    --band-heavy-bar: #ea580c;
 
-    --band-severe-bg: #7f1d1d;
-    --band-severe-fg: #fee2e2;
-    --band-severe-bar: #ef4444;
+    --band-severe-bg: #b91c1c;
+    --band-severe-fg: #ffffff;
+    --band-severe-bar: #b91c1c;
 
-    --band-nodata-bg: #334155;
-    --band-nodata-fg: #e2e8f0;
+    --band-nodata-bg: #475569;
+    --band-nodata-fg: #ffffff;
+
+    --crunch-text: #fb923c;
+    --chart-best-text: #4ade80;
+    --chart-worst-text: #f87171;
 
     --ring: #f8fafc;
     --shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
@@ -94,6 +102,7 @@ html, body {
   color: var(--text);
   background: var(--bg);
   -webkit-text-size-adjust: 100%;
+  overflow-x: clip;
 }
 
 a {
@@ -120,22 +129,43 @@ a {
   min-width: 0;
 }
 
+.mobile-map-slot {
+  min-width: 0;
+}
+
+.mobile-map-slot:empty {
+  display: none;
+}
+
 .map-pane {
   display: flex;
   flex-direction: column;
   width: 100%;
-  min-height: 440px;
+  min-width: 0;
+  min-height: 0;
   border-top: 1px solid var(--border);
   background: var(--surface);
 }
 
+.mobile-map-slot .map-pane {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
 .map-canvas {
   width: 100%;
-  height: 420px;
+  height: 280px;
   z-index: 1;
 }
 
-@media (min-width: 960px) {
+.map-pane.is-expanded .map-canvas {
+  height: 70vh;
+  height: 70dvh;
+}
+
+@media (min-width: 900px) {
   /* 100dvh (with 100vh fallback): on tablet browsers 100vh includes the area under
      the toolbar, which cut off the bottom of the sidebar and map */
   .app-shell {
@@ -155,6 +185,10 @@ a {
     padding: 16px;
   }
 
+  .mobile-map-slot {
+    display: none;
+  }
+
   .map-pane {
     flex: 1 1 auto;
     height: 100vh;
@@ -166,6 +200,10 @@ a {
   .map-canvas {
     flex: 1 1 auto;
     height: auto;
+  }
+
+  .map-expand-btn {
+    display: none;
   }
 }
 
@@ -364,8 +402,37 @@ a {
   cursor: pointer;
 }
 
-.dropdown-pick:hover {
+.dropdown-pick:hover,
+.dropdown-pick.is-active,
+.dropdown-pick[aria-selected="true"] {
   background: var(--accent-soft);
+}
+
+.dropdown-pick.is-active,
+.dropdown-pick[aria-selected="true"] {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.dropdown-title-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.dropdown-main {
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.dropdown-type {
+  flex: 0 0 auto;
+  font-size: 0.74rem;
+  font-weight: 600;
+  color: var(--text-muted);
+  white-space: nowrap;
 }
 
 .dropdown-action {
@@ -630,34 +697,75 @@ a {
   color: var(--text-muted);
 }
 
-/* Answer card actions: Google Maps link + "Log actual trip time" (wrap, never overflow) */
-.answer-actions {
+/* Primary navigation buttons directly under big number & band */
+.nav-actions {
   display: flex;
   flex-wrap: wrap;
-  align-items: center;
-  gap: 6px 12px;
-  margin: 8px 0 4px;
+  gap: 8px;
+  margin: 12px 0 8px;
 }
 
 .gmaps-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 40px;
+  flex: 1 1 230px;
+  min-height: 46px;
   max-width: 100%;
-  padding: 6px 12px;
+  padding: 10px 14px;
   border-radius: 8px;
   border: 1px solid var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-size: 0.88rem;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 1rem;
   font-weight: 700;
+  text-align: center;
   text-decoration: none;
 }
 
 .gmaps-btn:hover {
-  background: var(--accent);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
   color: #ffffff;
+}
+
+.waze-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 1 auto;
+  min-width: 92px;
+  min-height: 46px;
+  max-width: 100%;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.95rem;
+  font-weight: 700;
+  text-align: center;
+  text-decoration: none;
+}
+
+.waze-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+@media (max-width: 400px) {
+  .waze-btn {
+    flex: 1 1 100%;
+  }
+}
+
+/* Answer card secondary actions: "Log actual trip time" (wrap, never overflow) */
+.answer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 8px 0 4px;
 }
 
 .log-trip {
@@ -824,7 +932,7 @@ a {
   display: block;
   margin-top: 4px;
   font-weight: 600;
-  color: var(--band-heavy-fg);
+  color: var(--crunch-text);
 }
 
 /* Route cards */
@@ -1073,6 +1181,34 @@ a {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.map-toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.map-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.85rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.map-expand-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .live-map-btn {

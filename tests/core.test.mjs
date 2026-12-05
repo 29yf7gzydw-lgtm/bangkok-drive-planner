@@ -498,7 +498,16 @@ test('waitAdvice mixed trip: states leave Bangkok and arrive about times (exit +
 
 // ---------- Wave 5 audit: regression tests for every fix (see FIX_SUMMARY.md) ----------
 
-import { bootApp, makeEvent, settle, osrmResponse, osrmRoute, FakeElement } from './app-harness.mjs';
+import {
+  bootApp,
+  makeEvent,
+  settle,
+  osrmResponse,
+  osrmRoute,
+  photonResponse,
+  photonFeature,
+  FakeElement,
+} from './app-harness.mjs';
 
 // Comments stripped up front so selector lists parse cleanly
 const STYLES = fs
@@ -1265,4 +1274,371 @@ test('CSS/HTML: new answer-card controls wrap on phones and the minutes box is >
   assert.match(cssRule('.gmaps-btn'), /max-width:\s*100%/);
   assert.doesNotMatch(cssRule('.gmaps-btn'), /white-space:\s*nowrap/);
   assert.match(cssRule('.calib-note'), /overflow-wrap:\s*anywhere/);
+});
+
+// ---------- Round 4 tests: Thai/station search, Waze/GMaps, mobile map, distinct band colours ----------
+
+test('parseQuery: EN and TH station prefixes (with and without space), prefix-only, coords, and plain place', () => {
+  // English prefixes (case-insensitive, with & without space)
+  assert.deepEqual(BKK.parseQuery('BTS สะพานตากสิน'), { kind: 'station', q: 'สะพานตากสิน' });
+  assert.deepEqual(BKK.parseQuery('BTSสะพานตากสิน'), { kind: 'station', q: 'สะพานตากสิน' });
+  assert.deepEqual(BKK.parseQuery('bts asok'), { kind: 'station', q: 'asok' });
+  assert.deepEqual(BKK.parseQuery('MRT สุขุมวิท'), { kind: 'station', q: 'สุขุมวิท' });
+  assert.deepEqual(BKK.parseQuery('mrtสุขุมวิท'), { kind: 'station', q: 'สุขุมวิท' });
+  assert.deepEqual(BKK.parseQuery('ARL พญาไท'), { kind: 'station', q: 'พญาไท' });
+  assert.deepEqual(BKK.parseQuery('SRT บางซื่อ'), { kind: 'station', q: 'บางซื่อ' });
+  assert.deepEqual(BKK.parseQuery('Airport Link มักกะสัน'), { kind: 'station', q: 'มักกะสัน' });
+  assert.deepEqual(BKK.parseQuery('airport link   Suvarnabhumi'), { kind: 'station', q: 'Suvarnabhumi' });
+
+  // Thai prefixes (with & without space, longest prefix first, stacked prefix)
+  assert.deepEqual(BKK.parseQuery('รถไฟฟ้า อโศก'), { kind: 'station', q: 'อโศก' });
+  assert.deepEqual(BKK.parseQuery('รถไฟฟ้าอโศก'), { kind: 'station', q: 'อโศก' });
+  assert.deepEqual(BKK.parseQuery('สถานี สยาม'), { kind: 'station', q: 'สยาม' });
+  assert.deepEqual(BKK.parseQuery('สถานีสยาม'), { kind: 'station', q: 'สยาม' });
+  assert.deepEqual(BKK.parseQuery('สถานีรถไฟฟ้า สยาม'), { kind: 'station', q: 'สยาม' });
+  assert.deepEqual(BKK.parseQuery('สถานีรถไฟฟ้าสยาม'), { kind: 'station', q: 'สยาม' });
+  assert.deepEqual(BKK.parseQuery('สถานีรถไฟหัวลำโพง'), { kind: 'station', q: 'หัวลำโพง' });
+  assert.deepEqual(BKK.parseQuery('สถานีรถไฟฟ้า BTS สะพานตากสิน'), { kind: 'station', q: 'สะพานตากสิน' });
+
+  // Prefix-only or blank -> empty
+  for (const blank of ['', '   ', 'BTS', 'MRT  ', 'ARL', 'SRT', 'Airport Link', 'รถไฟฟ้า', 'สถานี', 'สถานีรถไฟ', 'สถานีรถไฟฟ้า']) {
+    assert.deepEqual(BKK.parseQuery(blank), { kind: 'empty', q: '' }, JSON.stringify(blank));
+  }
+
+  // Coords inside Thailand (lat 5..21, lon 97..106)
+  assert.deepEqual(BKK.parseQuery('13.7188, 100.5142'), {
+    kind: 'coords',
+    q: '13.7188, 100.5142',
+    coords: { lat: 13.7188, lon: 100.5142 },
+  });
+  assert.deepEqual(BKK.parseQuery('5,97'), { kind: 'coords', q: '5,97', coords: { lat: 5, lon: 97 } });
+  assert.deepEqual(BKK.parseQuery('21, 106'), { kind: 'coords', q: '21, 106', coords: { lat: 21, lon: 106 } });
+
+  // Coords outside Thailand -> plain place (not coords)
+  for (const outside of ['51.5074, -0.1278', '4.9, 100.5', '21.1, 100.5', '13.7, 96.9', '13.7, 106.1']) {
+    const res = BKK.parseQuery(outside);
+    assert.equal(res.kind, 'place', outside);
+    assert.equal(res.coords, undefined);
+  }
+
+  // Plain places: trimmed and whitespace collapsed
+  assert.deepEqual(BKK.parseQuery('  central   world  '), { kind: 'place', q: 'central world' });
+  assert.deepEqual(BKK.parseQuery('ไอคอ'), { kind: 'place', q: 'ไอคอ' });
+  assert.deepEqual(BKK.parseQuery('Mo Chit'), { kind: 'place', q: 'Mo Chit' });
+});
+
+test('wazeUrl builds destination-only navigation link and rejects invalid points', () => {
+  assert.equal(
+    BKK.wazeUrl({ lat: 13.7187781, lon: 100.5142128 }),
+    'https://waze.com/ul?ll=13.718778,100.514213&navigate=yes'
+  );
+  assert.equal(BKK.wazeUrl(null), null);
+  assert.equal(BKK.wazeUrl({ lat: NaN, lon: 100.5 }), null);
+  assert.equal(BKK.wazeUrl({}), null);
+});
+
+test('formatPhotonFeature maps OSM types to icons/labels and formats street/district second line', () => {
+  const st = BKK.formatPhotonFeature(
+    photonFeature('สะพานตากสิน', 13.7187781, 100.5142128, {
+      osm_key: 'railway',
+      osm_value: 'station',
+      street: 'ถนนกรุงธนบุรี',
+      district: 'สาทร',
+      city: 'กรุงเทพมหานคร',
+    })
+  );
+  assert.equal(st.icon, '🚆');
+  assert.equal(st.typeLabel, 'Station');
+  assert.equal(st.sub, 'ถนนกรุงธนบุรี, สาทร, กรุงเทพมหานคร');
+  assert.equal(st.outside, false);
+
+  assert.equal(BKK.photonPlaceType('shop', 'mall').icon, '🛍');
+  assert.equal(BKK.photonPlaceType('amenity', 'hospital').icon, '🏥');
+  assert.equal(BKK.photonPlaceType('amenity', 'restaurant').icon, '🍜');
+  assert.equal(BKK.photonPlaceType('building', 'yes').icon, '📍');
+});
+
+test('addRecentPlace keeps at most 5 places and de-duplicates within 50 m', () => {
+  let list = [];
+  list = BKK.addRecentPlace(list, { name: 'A', lat: 13.70, lon: 100.50 });
+  list = BKK.addRecentPlace(list, { name: 'B', lat: 13.71, lon: 100.51 });
+  // Within ~11 m of A -> replaces A and moves to front
+  list = BKK.addRecentPlace(list, { name: 'A updated', lat: 13.7001, lon: 100.50 });
+  assert.deepEqual(list.map((p) => p.name), ['A updated', 'B']);
+
+  for (let i = 0; i < 6; i++) {
+    list = BKK.addRecentPlace(list, { name: 'P' + i, lat: 13.72 + i * 0.01, lon: 100.52 });
+  }
+  assert.equal(list.length, 5);
+  assert.equal(list[0].name, 'P5');
+});
+
+test('band colours are pairwise distinct and every text/fill pair passes WCAG >= 4.5:1 (core & CSS light/dark)', () => {
+  const keys = ['light', 'moderate', 'heavy', 'severe'];
+  const expectedColors = {
+    light: '#16a34a',
+    moderate: '#ca8a04',
+    heavy: '#ea580c',
+    severe: '#b91c1c',
+  };
+  const bands = keys.map((k) => BKK.BANDS[k]);
+
+  // Pairwise distinct fills and exact palette
+  const uniqueFills = new Set(bands.map((b) => b.color.toLowerCase()));
+  assert.equal(uniqueFills.size, 4, 'all 4 band colours must be pairwise different');
+  for (const b of bands) {
+    assert.equal(b.color.toLowerCase(), expectedColors[b.key]);
+    const cr = BKK.contrastRatio(b.color, b.textColor);
+    assert.ok(cr >= 4.5, `${b.key} (${b.textColor} on ${b.color}) contrast ${cr.toFixed(2)} must be >= 4.5`);
+  }
+
+  // Verify styles.css light & dark themes keep all 4 distinct colours (no brown dark-mode collapse)
+  const rootBlocks = [];
+  const rootRe = /:root\s*\{([^}]*)\}/g;
+  let rm;
+  while ((rm = rootRe.exec(STYLES))) rootBlocks.push(rm[1]);
+  assert.ok(rootBlocks.length >= 2, 'styles.css must define light and dark :root variables');
+
+  for (const [idx, block] of rootBlocks.slice(0, 2).entries()) {
+    const theme = idx === 0 ? 'light' : 'dark';
+    const fills = new Set();
+    for (const k of keys) {
+      const bg = (block.match(new RegExp(`--band-${k}-bg:\\s*(#[0-9a-fA-F]{6})`)) || [])[1];
+      const fg = (block.match(new RegExp(`--band-${k}-fg:\\s*(#[0-9a-fA-F]{6})`)) || [])[1];
+      const bar = (block.match(new RegExp(`--band-${k}-bar:\\s*(#[0-9a-fA-F]{6})`)) || [])[1];
+      assert.equal(bg?.toLowerCase(), expectedColors[k], `${theme} --band-${k}-bg`);
+      assert.equal(bar?.toLowerCase(), expectedColors[k], `${theme} --band-${k}-bar`);
+      const cr = BKK.contrastRatio(bg, fg);
+      assert.ok(cr >= 4.5, `${theme} ${k} contrast ${cr?.toFixed(2)} must be >= 4.5`);
+      fills.add(bg.toLowerCase());
+    }
+    assert.equal(fills.size, 4, `${theme} mode must have 4 distinct band fills`);
+  }
+});
+
+test('app (mocked Photon): typing "BTS สะพานตากสิน" queries Photon with railway:station and picking sets place + pin', async () => {
+  const photonUrls = [];
+  const signals = [];
+  const taksin = photonFeature('สะพานตากสิน', 13.7187781, 100.5142128, {
+    osm_key: 'railway',
+    osm_value: 'station',
+    street: 'ถนนกรุงธนบุรี',
+    district: 'สาทร',
+    city: 'กรุงเทพมหานคร',
+  });
+
+  const app = bootApp({
+    fetch: async (url, init) => {
+      if (url.includes('photon.komoot.io')) {
+        photonUrls.push(url);
+        if (init && init.signal) signals.push(init.signal);
+        return photonResponse([taksin]);
+      }
+      if (url.includes('router.project-osrm.org')) {
+        return osrmResponse([osrmRoute(4500, 500, 'Charoen Krung Rd')]);
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    },
+  });
+  await settle();
+
+  // Typing triggers 350 ms debounce (no immediate request)
+  app.typeInput('from', 'BTS สะพานตากสิน');
+  assert.equal(photonUrls.length, 0, 'must debounce before calling Photon');
+  assert.equal(app.pendingTimers().length, 1);
+  assert.ok(app.pendingTimers()[0].ms >= 350);
+
+  // Flush debounce -> sends exact q=สะพานตากสิน&osm_tag=railway:station
+  app.flushTimers();
+  await settle();
+
+  assert.equal(photonUrls.length, 1);
+  const parsedUrl = new URL(photonUrls[0]);
+  assert.equal(parsedUrl.searchParams.get('q'), 'สะพานตากสิน');
+  assert.equal(parsedUrl.searchParams.get('osm_tag'), 'railway:station');
+  assert.match(photonUrls[0], new RegExp('q=' + encodeURIComponent('สะพานตากสิน') + '&osm_tag=railway:station'));
+
+  // Dropdown shows suggestion with Station icon/label + second line + Search all of Thailand
+  assert.equal(app.$('from-dropdown').classList.contains('hidden'), false);
+  assert.equal(app.$('from-input').getAttribute('aria-expanded'), 'true');
+  const picks = app.$('from-dropdown').querySelectorAll('.dropdown-pick');
+  assert.ok(picks.length >= 2, 'suggestion + Search all of Thailand row');
+  assert.match(picks[0].innerHTML, /🚆 สะพานตากสิน/);
+  assert.match(picks[0].innerHTML, /ถนนกรุงธนบุรี, สาทร/);
+  assert.equal(picks[picks.length - 1].textContent, 'Not here? Search all of Thailand');
+
+  // Keyboard ↑/↓ moves highlight and updates aria-activedescendant; Enter picks it
+  app.$('from-input').dispatchEvent(makeEvent('keydown', { key: 'ArrowDown' }));
+  assert.equal(app.$('from-input').getAttribute('aria-activedescendant'), picks[0].id);
+  assert.equal(picks[0].getAttribute('aria-selected'), 'true');
+  app.$('from-input').dispatchEvent(makeEvent('keydown', { key: 'Enter' }));
+
+  assert.equal(app.$('from-input').value, 'สะพานตากสิน');
+  assert.equal(app.$('from-dropdown').classList.contains('hidden'), true);
+  const pinA = app.endpointMarkers().find((m) => String(m.tooltip).startsWith('A: '));
+  assert.ok(pinA, 'picking suggestion must place pin A');
+  assert.equal(pinA.tooltip, 'A: สะพานตากสิน');
+  assert.ok(Math.abs(pinA.latlng[0] - 13.7187781) < 1e-6);
+  assert.ok(Math.abs(pinA.latlng[1] - 100.5142128) < 1e-6);
+
+  // Typing again aborts an in-flight Photon request via AbortController
+  app.typeInput('to', 'ไอคอ');
+  app.flushTimers();
+  await Promise.resolve();
+  assert.equal(signals.length, 2);
+  assert.equal(signals[1].aborted, false);
+  app.typeInput('to', 'ไอคอน');
+  assert.equal(signals[1].aborted, true, 'typing must abort previous in-flight Photon request');
+
+  // Coordinates need no network request
+  const beforeCoords = photonUrls.length;
+  app.typeInput('to', '13.7268, 100.5103');
+  assert.equal(app.pendingTimers().length, 0);
+  assert.equal(photonUrls.length, beforeCoords);
+  assert.equal(app.$('to-dropdown').classList.contains('hidden'), false);
+  app.$('to-input').dispatchEvent(makeEvent('keydown', { key: 'Enter' }));
+  assert.equal(app.$('to-input').value, '13.7268, 100.5103');
+
+  // Plan -> recent list fills in localStorage (bkkdp.recent)
+  app.submit();
+  await settle();
+  const recent = JSON.parse(app.store.get('bkkdp.recent'));
+  assert.equal(recent.length, 2);
+  assert.equal(recent[0].name, '13.7268, 100.5103');
+  assert.equal(recent[1].name, 'สะพานตากสิน');
+
+  // Focusing an empty field shows Saved places + Recent
+  app.$('from-input').value = '';
+  app.$('from-input').dispatchEvent(makeEvent('focus'));
+  assert.equal(app.$('from-dropdown').classList.contains('hidden'), false);
+  assert.match(app.$('from-dropdown').textContent, /Saved places/);
+  assert.match(app.$('from-dropdown').textContent, /Recent/);
+  assert.ok(
+    app.$('from-dropdown').querySelectorAll('.dropdown-pick').some((p) => p.innerHTML.includes('สะพานตากสิน')),
+    'Recent section lists the planned station'
+  );
+});
+
+test('app (mocked Photon): 0 station results retries once without osm_tag; Enter falls back to Nominatim with stripped q', async () => {
+  const urls = [];
+  const fallbackPlace = photonFeature('Saphan Taksin Pier', 13.7185, 100.5135, {
+    osm_key: 'amenity',
+    osm_value: 'ferry_terminal',
+    district: 'สาทร',
+  });
+  const app = bootApp({
+    fetch: async (url) => {
+      urls.push(url);
+      if (url.includes('photon.komoot.io') && url.includes('osm_tag=railway:station')) {
+        return photonResponse([]);
+      }
+      if (url.includes('photon.komoot.io')) {
+        return photonResponse([fallbackPlace]);
+      }
+      if (url.includes('nominatim.openstreetmap.org')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ name: 'สะพานตากสิน', display_name: 'สะพานตากสิน, สาทร', lat: '13.7188', lon: '100.5142' }],
+        };
+      }
+      return { ok: true, status: 200, json: async () => [] };
+    },
+  });
+  await settle();
+
+  app.typeInput('from', 'BTS สะพานตากสิน');
+  app.flushTimers();
+  await settle();
+  const photonCalls = urls.filter((u) => u.includes('photon.komoot.io'));
+  assert.equal(photonCalls.length, 2, 'station query with 0 results retries once without filter');
+  assert.ok(photonCalls[0].includes('osm_tag=railway:station'));
+  assert.ok(!photonCalls[1].includes('osm_tag=railway:station'));
+  assert.match(app.$('from-dropdown').querySelectorAll('.dropdown-pick')[0].innerHTML, /Saphan Taksin Pier/);
+
+  // Escape closes dropdown; pressing Enter while closed falls back to Nominatim with stripped q
+  app.$('from-input').dispatchEvent(makeEvent('keydown', { key: 'Escape' }));
+  assert.equal(app.$('from-dropdown').classList.contains('hidden'), true);
+  app.$('from-input').dispatchEvent(makeEvent('keydown', { key: 'Enter' }));
+  await settle();
+  const nomCalls = urls.filter((u) => u.includes('nominatim.openstreetmap.org'));
+  assert.equal(nomCalls.length, 1);
+  assert.equal(new URL(nomCalls[0]).searchParams.get('q'), 'สะพานตากสิน');
+});
+
+test('app: Navigate in Google Maps & Waze buttons sit at top of answer card, carry valid URLs, and follow swap', async () => {
+  const html = fs.readFileSync(path.resolve(__dirname, '../index.html'), 'utf8');
+  assert.equal((html.match(/id="answer-gmaps"/g) || []).length, 1, 'only one Google Maps link');
+  assert.ok(
+    html.indexOf('id="answer-nav"') > html.indexOf('id="answer-band"') &&
+    html.indexOf('id="answer-nav"') < html.indexOf('id="answer-verdict"'),
+    'Navigate buttons sit directly under the big number & band'
+  );
+  assert.match(html, /Navigate in Google Maps/);
+  assert.match(html, /Search:\s*<a[^>]*>Photon \(komoot\)<\/a>[\s\S]*<a[^>]*>Nominatim<\/a>/);
+
+  const app = await plannedAt('2026-10-07T09:00:00+07:00', { day: 'Wed', time: '10:00' });
+  const [a, , c] = BKK.PRESETS;
+  assert.equal(app.$('answer-gmaps').href, BKK.googleMapsDirUrl(a, c));
+  assert.equal(app.$('answer-waze').href, BKK.wazeUrl(c));
+  assert.equal(app.$('answer-waze').getAttribute('target'), '_blank');
+  assert.match(app.$('answer-waze').getAttribute('rel'), /noopener/);
+
+  app.$('swap-btn').click();
+  await settle();
+  assert.equal(app.$('answer-waze').href, BKK.wazeUrl(a));
+});
+
+test('app: below 900px map mounts directly under answer card, supports Bigger map toggle, and calls invalidateSize', async () => {
+  const html = fs.readFileSync(path.resolve(__dirname, '../index.html'), 'utf8');
+  assert.ok(
+    html.indexOf('id="mobile-map-slot"') > html.indexOf('id="answer-section"') &&
+    html.indexOf('id="mobile-map-slot"') < html.indexOf('id="wait-section"'),
+    'mobile-map-slot sits directly after answer card and before Go now or wait'
+  );
+
+  const app = bootApp({
+    innerWidth: 390,
+    fetch: routesFetch([osrmRoute(4000, 480, 'Ratchawithi Rd')]),
+  });
+  await settle();
+
+  assert.equal(app.$('map-pane').parentNode, app.$('mobile-map-slot'), 'map mounts in mobile slot below 900px');
+  const beforeToggle = app.mapObj.invalidateSizeCalls;
+  app.$('map-expand-btn').click();
+  assert.equal(app.$('map-pane').classList.contains('is-expanded'), true);
+  assert.equal(app.$('map-expand-btn').getAttribute('aria-pressed'), 'true');
+  assert.ok(app.mapObj.invalidateSizeCalls > beforeToggle, 'expand toggle calls invalidateSize()');
+
+  // Plan fits bounds on mobile
+  const beforeFit = app.mapObj.fitBoundsCalls;
+  app.pickSaved('from', 0);
+  app.pickSaved('to', 2);
+  app.submit();
+  await settle();
+  assert.ok(app.mapObj.fitBoundsCalls > beforeFit, 'planning fits route bounds');
+
+  // Resize to desktop (>= 900px) -> moves map back to app-shell, resets expanded, calls invalidateSize
+  const beforeResize = app.mapObj.invalidateSizeCalls;
+  app.resize(1280);
+  assert.equal(app.$('map-pane').parentNode, app.$('app-shell'));
+  assert.equal(app.$('map-pane').classList.contains('is-expanded'), false);
+  assert.ok(app.mapObj.invalidateSizeCalls > beforeResize);
+});
+
+test('dedupePlaces collapses same-name same-type places within 300 m, keeps distinct ones', () => {
+  const B = require('../core.js');
+  const items = [
+    { name: 'ICONSIAM', typeLabel: 'Mall', lat: 13.7268, lon: 100.5103 },
+    { name: 'iconsiam ', typeLabel: 'Mall', lat: 13.7270, lon: 100.5105 },   // same mall, ~30 m
+    { name: 'Asok', typeLabel: 'Station', lat: 13.7370, lon: 100.5604 },
+    { name: 'Asok', typeLabel: 'Station', lat: 13.7372, lon: 100.5606 },     // second platform
+    { name: 'Asok', typeLabel: 'Station', lat: 13.7600, lon: 100.5604 },     // ~2.5 km away: keep
+    { name: 'ICONSIAM', typeLabel: 'Place', lat: 13.7268, lon: 100.5103 },   // different type: keep
+  ];
+  const out = B.dedupePlaces(items);
+  assert.deepEqual(out.map(i => i.name + '/' + i.typeLabel + '/' + i.lat), [
+    'ICONSIAM/Mall/13.7268', 'Asok/Station/13.737', 'Asok/Station/13.76', 'ICONSIAM/Place/13.7268',
+  ]);
+  assert.deepEqual(B.dedupePlaces(null), []);
 });
