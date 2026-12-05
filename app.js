@@ -8,6 +8,7 @@
   }
 
   const STORAGE_KEY = 'bkkdp.places';
+  const CALIB_STORAGE_KEY = 'bkkdp.calibration';
   const NOMINATIM_BKK_URL =
     'https://nominatim.openstreetmap.org/search?format=jsonv2&countrycodes=th&viewbox=100.30,14.10,100.95,13.45&bounded=1&limit=5&q=';
   const NOMINATIM_TH_URL =
@@ -37,6 +38,7 @@
     hasPlanned: false,
     routeCache: new Map(), // key -> OSRM routes array
     currentRoutes: [], // enriched & ranked routes
+    currentRouteKey: null, // routeCacheKey of currentRoutes
     selectedRouteIndex: 0,
     incidents: [],
     incidentsUpdatedAt: null,
@@ -85,6 +87,16 @@
     answerOsrm: document.getElementById('answer-osrm'),
     answerAvoid: document.getElementById('answer-avoid'),
     answerBasis: document.getElementById('answer-basis'),
+    answerGmaps: document.getElementById('answer-gmaps'),
+    calibNote: document.getElementById('calib-note'),
+    calibText: document.getElementById('calib-text'),
+    calibReset: document.getElementById('calib-reset'),
+    logTripBtn: document.getElementById('log-trip-btn'),
+    logTripForm: document.getElementById('log-trip-form'),
+    logTripMin: document.getElementById('log-trip-min'),
+    logTripSave: document.getElementById('log-trip-save'),
+    logTripCancel: document.getElementById('log-trip-cancel'),
+    logTripMsg: document.getElementById('log-trip-msg'),
 
     waitSection: document.getElementById('wait-section'),
     waitTitle: document.getElementById('wait-title'),
@@ -141,13 +153,8 @@
     return pad2(partsOrDate.hour) + ':' + pad2(partsOrDate.minute);
   }
 
-  function formatDuration(mins) {
-    const total = Math.max(1, Math.round(mins));
-    if (total < 60) return total + ' min';
-    const h = Math.floor(total / 60);
-    const m = total % 60;
-    return m > 0 ? h + ' h ' + m + ' min' : h + ' h';
-  }
+  // Single shared formatter (core.js) so every card rounds minutes identically
+  const formatDuration = BKK.formatDuration;
 
   function fmtKm(km) {
     return km >= 10 ? String(Math.round(km)) : km.toFixed(1);
@@ -208,6 +215,29 @@
     } catch (_) {
       // Ignore storage quota / private mode errors
     }
+  }
+
+  // ---------- Personal route calibration (localStorage) ----------
+
+  function loadCalibration() {
+    try {
+      return BKK.parseCalibrationStore(window.localStorage.getItem(CALIB_STORAGE_KEY));
+    } catch (_) {
+      return BKK.parseCalibrationStore(null);
+    }
+  }
+
+  function saveCalibration(store) {
+    try {
+      window.localStorage.setItem(CALIB_STORAGE_KEY, JSON.stringify(store));
+    } catch (_) {
+      // Ignore storage quota / private mode errors
+    }
+  }
+
+  function currentCalibrationTrips() {
+    if (!state.from || !state.to) return [];
+    return BKK.calibrationTripsFor(loadCalibration(), state.from, state.to);
   }
 
   function getAllSavedPlaces() {
@@ -709,30 +739,21 @@
     }
   }
 
-  function incidentKey(inc) {
-    return inc.eid != null ? String(inc.eid) : (inc.latitude + ',' + inc.longitude + ',' + inc.title);
-  }
-
   function getActiveBangkokIncidents() {
     const now = new Date();
-    return state.incidents.filter(
-      (inc) => BKK.isIncidentInViewbox(inc) && BKK.isIncidentActive(inc, now)
+    return BKK.dedupeIncidents(
+      state.incidents.filter((inc) => BKK.isIncidentInViewbox(inc) && BKK.isIncidentActive(inc, now))
     );
   }
 
+  // Union of every route's incidents; the same accident reported on two alternatives (even
+  // under different eids) is listed once.
   function getPlannedRouteIncidents() {
-    const seen = new Set();
-    const list = [];
+    const all = [];
     state.currentRoutes.forEach(function (r) {
-      (r.incidents || []).forEach(function (inc) {
-        const key = incidentKey(inc);
-        if (!seen.has(key)) {
-          seen.add(key);
-          list.push(inc);
-        }
-      });
+      (r.incidents || []).forEach(function (inc) { all.push(inc); });
     });
-    return list;
+    return BKK.dedupeIncidents(all);
   }
 
   function renderIncidentStatus() {
@@ -797,17 +818,12 @@
     if (state.hasPlanned && state.currentRoutes.length > 0) {
       // Keep every active Bangkok-area incident visible at 0.45 opacity,
       // and show incidents within 300 m of the route at full opacity on top.
+      // Route copies come first, so a background duplicate of an on-route incident is dropped.
       const routeIncs = getPlannedRouteIncidents();
-      const routeKeys = new Set(routeIncs.map(incidentKey));
-
-      activeBkk.forEach(function (inc) {
-        if (!routeKeys.has(incidentKey(inc))) {
-          addIncidentMarker(inc, 0.45, 0);
-        }
-      });
-
-      routeIncs.forEach(function (inc) {
-        addIncidentMarker(inc, 1, 600);
+      const onRoute = new Set(routeIncs);
+      BKK.dedupeIncidents(routeIncs.concat(activeBkk)).forEach(function (inc) {
+        if (onRoute.has(inc)) addIncidentMarker(inc, 1, 600);
+        else addIncidentMarker(inc, 0.45, 0);
       });
     } else {
       // No route yet: show active Bangkok incidents at full opacity
@@ -819,21 +835,51 @@
 
   // ---------- OSRM Routing & Planning ----------
 
+  // Hide every result card and route line so a failed (re-)plan never leaves the
+  // previous trip's answer on screen next to the error.
+  function clearResults() {
+    state.currentRoutes = [];
+    state.currentRouteKey = null;
+    state.selectedRouteIndex = 0;
+    els.answerSection.classList.add('hidden');
+    closeLogTrip();
+    showLogTripMsg('');
+    els.waitSection.classList.add('hidden');
+    els.routesSection.classList.add('hidden');
+    els.curveSection.classList.add('hidden');
+    els.heatmapSection.classList.remove('hidden');
+    els.footerBasis.textContent = BKK.BASIS_TEXT;
+    renderRoutesOnMap(false);
+    renderIncidentLayer();
+    renderIncidentStatus();
+  }
+
+  let planSeq = 0;
+
+  function setPlanBusy(busy) {
+    els.planBtn.disabled = busy;
+    els.planBtn.textContent = busy ? 'Finding routes…' : 'Plan drive';
+  }
+
   async function planDrive() {
+    const seq = ++planSeq;
+    setPlanBusy(false); // a superseded in-flight request must not leave the button stuck
     showFormError('');
 
     // If user typed an exact saved/preset name without clicking dropdown, resolve it
+    // (via setPlace so the map marker and save bar are updated too)
     ['from', 'to'].forEach(function (field) {
       if (!state[field]) {
         const val = fieldEls(field).input.value.trim().toLowerCase();
         if (val) {
           const match = getAllSavedPlaces().find((p) => p.name.toLowerCase() === val);
-          if (match) state[field] = { name: match.name, lat: match.lat, lon: match.lon, preset: match.preset };
+          if (match) setPlace(field, { name: match.name, lat: match.lat, lon: match.lon, preset: match.preset });
         }
       }
     });
 
     if (!state.from || !state.to) {
+      clearResults();
       showFormError('Choose both From and To places (press Enter / 🔍, use ⭐ saved places, or 📍 pick on map).');
       return;
     }
@@ -845,8 +891,7 @@
       return;
     }
 
-    els.planBtn.disabled = true;
-    els.planBtn.textContent = 'Finding routes…';
+    setPlanBusy(true);
 
     try {
       const url =
@@ -859,18 +904,22 @@
       const data = await res.json();
 
       if (data.code !== 'Ok' || !Array.isArray(data.routes) || data.routes.length === 0) {
+        if (seq !== planSeq) return; // a newer plan superseded this one
+        clearResults();
         showFormError('No driving route found between these two points.');
         return;
       }
 
       state.routeCache.set(key, data.routes.slice(0, 3));
+      if (seq !== planSeq) return;
       state.hasPlanned = true;
       recomputeFromCache(true);
     } catch (_) {
+      if (seq !== planSeq) return;
+      clearResults();
       showFormError('Could not fetch routes from OSRM. Please try again.', planDrive);
     } finally {
-      els.planBtn.disabled = false;
-      els.planBtn.textContent = 'Plan drive';
+      if (seq === planSeq) setPlanBusy(false);
     }
   }
 
@@ -882,6 +931,8 @@
 
     const { hour, minute } = parseTimeInput(state.time);
     const chosenDate = BKK.bangkokDateForDayTime(state.day, hour, minute, new Date());
+    // Real trips the user logged on this corridor (same From/To within 1 km)
+    const calOpts = { calibration: currentCalibrationTrips() };
 
     const enriched = rawRoutes.map(function (r, idx) {
       const distanceKm = r.distance / 1000;
@@ -916,45 +967,24 @@
         };
       } else if (tripKind === 'mixed') {
         if (state.mode === 'arrive') {
-          const bkkTargetArrive = new Date(chosenDate.getTime() - split.outEmptyMin * 60000);
-          const lb = BKK.leaveBy(split.bkkKm, bkkTargetArrive);
-          if (lb.ok) {
-            departDateForIncidents = lb.departDate;
-            calc = {
-              ok: true,
-              kind: 'mixed',
-              departDate: lb.departDate,
-              bkkMinutes: lb.minutes,
-              outMinutes: split.outEmptyMin,
-              buffer: lb.buffer,
-              totalMinutes: lb.minutes + split.outEmptyMin,
-              minutes: lb.minutes + split.outEmptyMin,
-              segments: lb.segments,
-            };
-          } else {
-            calc = {
-              ok: false,
-              kind: 'mixed',
-              reason: lb.reason,
-              bkkMinutes: null,
-              outMinutes: split.outEmptyMin,
-              totalMinutes: null,
-              minutes: null,
-              segments: [],
-            };
+          // Handles both outbound (Bangkok part first) and inbound (outside part first) trips
+          calc = BKK.leaveByEstimate(split, chosenDate, calOpts);
+          if (calc.ok) {
+            departDateForIncidents = calc.departDate;
           }
         } else {
-          calc = BKK.tripEstimate(split, chosenDate);
+          calc = BKK.tripEstimate(split, chosenDate, calOpts);
         }
       } else {
-        // All inside Bangkok — unchanged from Round 1
+        // All inside Bangkok (whole OSRM distance)
         if (state.mode === 'arrive') {
-          const lb = BKK.leaveBy(distanceKm, chosenDate);
+          const lb = BKK.leaveBy(distanceKm, chosenDate, calOpts);
           if (lb.ok) {
             departDateForIncidents = lb.departDate;
             calc = Object.assign({}, lb, {
               kind: 'bangkok',
               bkkMinutes: lb.minutes,
+              modelBkkMinutes: lb.modelMinutes,
               outMinutes: 0,
               totalMinutes: lb.minutes,
             });
@@ -962,17 +992,8 @@
             calc = Object.assign({}, lb, { kind: 'bangkok' });
           }
         } else {
-          const tm = BKK.tripMinutes(distanceKm, chosenDate);
-          if (tm.ok) {
-            calc = Object.assign({}, tm, {
-              kind: 'bangkok',
-              bkkMinutes: tm.minutes,
-              outMinutes: 0,
-              totalMinutes: tm.minutes,
-            });
-          } else {
-            calc = Object.assign({}, tm, { kind: 'bangkok' });
-          }
+          // Same core path (and same calibration) the "Go now or wait?" card uses
+          calc = BKK.tripEstimate({ bkkKm: distanceKm, outKm: 0, outEmptyMin: 0 }, chosenDate, calOpts);
         }
       }
 
@@ -991,12 +1012,25 @@
         iticMinutes: tripKind === 'outside' ? null : (calc.ok ? calc.totalMinutes : null),
         departDate: departDateForIncidents,
         chosenDate,
+        calTrips: calOpts.calibration,
         incidents,
       };
     });
 
+    // Keep the user's selected alternative across background recomputes (60 s "Now" tick,
+    // 5-min incident refresh, day/time/mode changes). Only a fresh plan resets to Recommended.
+    const prevSelected = state.currentRoutes[state.selectedRouteIndex];
+    const keepRawIndex =
+      !fitMap && state.currentRouteKey === key && prevSelected ? prevSelected.rawIndex : null;
+
     state.currentRoutes = BKK.rankRoutes(enriched);
-    state.selectedRouteIndex = 0;
+    state.currentRouteKey = key;
+    const keptIndex = state.currentRoutes.findIndex(function (r) { return r.rawIndex === keepRawIndex; });
+    state.selectedRouteIndex = keptIndex >= 0 ? keptIndex : 0;
+    if (fitMap) {
+      closeLogTrip();
+      showLogTripMsg('');
+    }
 
     renderAnswerCard();
     renderWaitAdvice();
@@ -1020,9 +1054,112 @@
     return BKK.BASIS_TEXT;
   }
 
+  // The route every result card describes: the one selected on the map / in Route options
+  function selectedRoute() {
+    return state.currentRoutes[state.selectedRouteIndex] || state.currentRoutes[0];
+  }
+
+  function selectRoute(idx) {
+    state.selectedRouteIndex = idx;
+    renderAnswerCard();
+    renderWaitAdvice();
+    renderRouteCards();
+    renderDepartureCurve();
+    renderRoutesOnMap(false);
+  }
+
+  function pluralTrips(n) {
+    return n + ' real trip' + (n === 1 ? '' : 's');
+  }
+
+  // Google Maps link, "Adjusted from N real trips" note + Reset, and the "Log actual trip time" control
+  function renderAnswerExtras(rec) {
+    const url = BKK.googleMapsDirUrl(state.from, state.to);
+    if (url) {
+      els.answerGmaps.href = url;
+      els.answerGmaps.classList.remove('hidden');
+    } else {
+      els.answerGmaps.classList.add('hidden');
+    }
+
+    // Calibration scales the Bangkok (iTIC) part, so it needs a successful iTIC estimate
+    const canCalibrate = rec.tripKind !== 'outside' && rec.calc.ok;
+    els.logTripBtn.classList.toggle('hidden', !canCalibrate);
+    if (!canCalibrate) closeLogTrip();
+
+    const cal = canCalibrate ? rec.calc.calibration : null;
+    if (cal) {
+      const modelTotal = rec.calc.modelBkkMinutes + (rec.calc.outMinutes || 0);
+      const where = cal.scope === 'band'
+        ? ' (' + BKK.calibrationBandLabel(cal.band) + ')'
+        : ' on this route (other times of day)';
+      els.calibText.textContent =
+        'Adjusted from ' + pluralTrips(cal.count) + where + ' — traffic model alone says ' +
+        formatDuration(modelTotal) + '.';
+      els.calibNote.classList.remove('hidden');
+    } else {
+      els.calibText.textContent = '';
+      els.calibNote.classList.add('hidden');
+    }
+  }
+
+  function openLogTrip() {
+    els.logTripForm.classList.remove('hidden');
+    els.logTripBtn.setAttribute('aria-expanded', 'true');
+    els.logTripMin.value = '';
+    els.logTripMin.focus();
+  }
+
+  function closeLogTrip() {
+    els.logTripForm.classList.add('hidden');
+    els.logTripBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function showLogTripMsg(text, isError) {
+    els.logTripMsg.textContent = text || '';
+    els.logTripMsg.classList.toggle('hidden', !text);
+    els.logTripMsg.classList.toggle('is-error', Boolean(isError));
+  }
+
+  function saveLoggedTrip() {
+    const rec = selectedRoute();
+    const actual = BKK.parseActualMinutes(els.logTripMin.value);
+    if (!rec || !rec.calc.ok || rec.tripKind === 'outside') return;
+    if (actual == null) {
+      showLogTripMsg('Enter the real drive time in whole minutes (1–600).', true);
+      return;
+    }
+    // Store the MODEL minutes (never already-adjusted ones) so the learned ratio cannot drift
+    const bkkStart = rec.calc.bkkStartDate || rec.departDate;
+    const res = BKK.logCalibrationTrip(loadCalibration(), state.from, state.to, {
+      band: BKK.calibrationBand(bkkStart),
+      modelMin: rec.calc.modelBkkMinutes,
+      outMin: rec.calc.outMinutes || 0,
+      actualMin: actual,
+      at: Date.now(),
+    });
+    if (!res.ok) {
+      showLogTripMsg('Could not save this trip.', true);
+      return;
+    }
+    saveCalibration(res.store);
+    closeLogTrip();
+    const n = BKK.calibrationTripsFor(res.store, state.from, state.to).length;
+    showLogTripMsg('Saved — ' + pluralTrips(n) + ' logged for this route. Estimates updated.');
+    recomputeFromCache(false);
+  }
+
+  function resetCalibration() {
+    if (!state.from || !state.to) return;
+    saveCalibration(BKK.resetCalibrationCorridor(loadCalibration(), state.from, state.to));
+    showLogTripMsg('Reset — back to the traffic model for this route.');
+    recomputeFromCache(false);
+  }
+
   function renderAnswerCard() {
-    const rec = state.currentRoutes[0];
+    const rec = selectedRoute();
     if (!rec) return;
+    renderAnswerExtras(rec);
 
     els.answerSection.classList.remove('hidden');
     const basis = basisTextForTrip(rec.tripKind);
@@ -1063,8 +1200,16 @@
       // Mixed trip: Bangkok iTIC part + outside Bangkok OSRM empty-road part
       const firstSeg = rec.calc.segments[0];
       const depParts = BKK.bangkokParts(rec.departDate);
-      const spd = firstSeg ? firstSeg.speed : BKK.speedAt(depParts.dayName, depParts.hour);
+      // Inbound trips reach Bangkok after the outside part — describe traffic at that time
+      const isInbound = rec.calc.outLeadMin > 0 && rec.calc.bkkStartDate;
+      const bkkParts = isInbound ? BKK.bangkokParts(rec.calc.bkkStartDate) : depParts;
+      const spd = firstSeg ? firstSeg.speed : BKK.speedAt(bkkParts.dayName, bkkParts.hour);
       const b = BKK.band(spd);
+      const trafficStr = isInbound
+        ? b.label + ' Bangkok traffic (' + spd.toFixed(1) + ' km/h when you reach Bangkok ≈ ' +
+          bkkParts.dayName + ' ' + fmtHHMM(rec.calc.bkkStartDate, true) + '). '
+        : b.label + ' Bangkok traffic (' + spd.toFixed(1) + ' km/h at ' +
+          depParts.dayName + ' ' + fmtHHMM(depParts) + '). ';
 
       els.answerTime.textContent = '≈ ' + formatDuration(rec.calc.totalMinutes);
       els.answerBand.textContent = b.label + ' (BKK)';
@@ -1077,15 +1222,13 @@
 
       if (state.mode === 'arrive') {
         els.answerOsrm.textContent =
-          b.label + ' Bangkok traffic (' + spd.toFixed(1) + ' km/h at ' +
-          depParts.dayName + ' ' + fmtHHMM(depParts) + '). ' +
+          trafficStr +
           'Leave by ' + fmtHHMM(depParts) + ' to arrive ' + fmtHHMM(rec.chosenDate) +
           '. Empty-road total (OSRM): ' + formatDuration(rec.osrmMinutes) + '.';
       } else {
         const arrDate = new Date(rec.departDate.getTime() + rec.calc.totalMinutes * 60000);
         els.answerOsrm.textContent =
-          b.label + ' Bangkok traffic (' + spd.toFixed(1) + ' km/h at ' +
-          depParts.dayName + ' ' + fmtHHMM(depParts) + '). ' +
+          trafficStr +
           'Arrive ≈ ' + fmtHHMM(arrDate, true) +
           '. Empty-road total (OSRM): ' + formatDuration(rec.osrmMinutes) + '.';
       }
@@ -1145,7 +1288,7 @@
   // ---------- Rendering: Go now or wait? Card ----------
 
   function renderWaitAdvice() {
-    const route = state.currentRoutes[state.selectedRouteIndex] || state.currentRoutes[0];
+    const route = selectedRoute();
 
     // Show only in Leave-at mode, and hide for all-outside trips
     if (!route || state.mode !== 'leave' || route.tripKind === 'outside') {
@@ -1153,19 +1296,26 @@
       return;
     }
 
-    const baseDate = state.isNowTime ? new Date() : route.chosenDate;
+    // "Now" must be the exact departure the answer card used (the time shown in the input),
+    // not a fresh new Date() a few minutes off — otherwise the two cards can disagree by 1–2 min.
+    const baseDate = route.departDate;
     const isMixed = route.tripKind === 'mixed';
+    const isInbound = isMixed && route.split.outLeadMin > 0;
     const distKm = isMixed ? route.split.bkkKm : route.distanceKm;
-    const advice = isMixed
-      ? BKK.waitAdvice(distKm, baseDate, undefined, { outEmptyMin: route.split.outEmptyMin })
-      : BKK.waitAdvice(distKm, baseDate);
+    const advice = BKK.waitAdvice(distKm, baseDate, undefined, {
+      outEmptyMin: isMixed ? route.split.outEmptyMin : 0,
+      outLeadMin: isMixed ? route.split.outLeadMin : 0,
+      calibration: route.calTrips,
+    });
 
     els.waitSection.classList.remove('hidden');
     els.waitTitle.textContent = state.isNowTime
       ? 'Go now or wait?'
       : 'Leave at ' + state.time + ' or wait?';
     els.waitVerdict.textContent = advice.text;
-    els.waitBasis.textContent = BKK.BASIS_TEXT;
+    const nowCal = advice.options[0] && advice.options[0].calibration;
+    els.waitBasis.textContent = BKK.BASIS_TEXT +
+      (nowCal ? ' Times adjusted from your ' + pluralTrips(route.calTrips.length) + ' on this route.' : '');
 
     if (route.tripKind === 'mixed') {
       els.waitMixedNote.textContent =
@@ -1187,12 +1337,13 @@
       pill.className = 'wait-pill band-' + bandKey + (isBest ? ' is-best' : '');
       const offsetLabel = opt.offsetMin === 0 ? 'Now' : '+' + opt.offsetMin;
       const departStr = fmtHHMM(opt.depart, false);
-      const minStr = opt.ok ? Math.round(opt.minutes) + ' min' : '—';
+      // Door-to-door time, same number and same formatter as the answer card
+      const minStr = opt.ok ? formatDuration(opt.totalMinutes) : '—';
 
       pill.title =
         offsetLabel + ' (' + departStr + '): ' +
         (opt.ok
-          ? opt.minutes.toFixed(1) + ' min (' + opt.speedAtDepart.toFixed(1) + ' km/h, ' + opt.band.label + ')'
+          ? formatDuration(opt.totalMinutes) + ' (' + opt.speedAtDepart.toFixed(1) + ' km/h, ' + opt.band.label + ')'
           : BKK.NO_DATA_REASON);
 
       pill.innerHTML =
@@ -1209,17 +1360,19 @@
       els.waitPills.appendChild(pill);
     });
 
-    // Small verification table under the pills (depart, minutes, [leave BKK], arrive)
+    // Small verification table under the pills (depart, minutes, [leave/reach BKK], arrive)
+    const bkkCol = isInbound ? 'Reach BKK' : 'Leave BKK';
     const rows = [
       isMixed
-        ? '<thead><tr><th>Depart</th><th>Minutes (BKK)</th><th>Leave BKK</th><th>Arrive ≈</th></tr></thead><tbody>'
+        ? '<thead><tr><th>Depart</th><th>Minutes (BKK)</th><th>' + bkkCol + '</th><th>Arrive ≈</th></tr></thead><tbody>'
         : '<thead><tr><th>Depart</th><th>Minutes</th><th>Arrive</th></tr></thead><tbody>',
     ];
     advice.options.forEach(function (opt, idx) {
       const offsetLabel = opt.offsetMin === 0 ? 'Now' : '+' + opt.offsetMin;
       const departStr = fmtHHMM(opt.depart, false) + ' (' + offsetLabel + ')';
       const minStr = opt.ok ? opt.minutes.toFixed(1) + ' min' : '—';
-      const exitStr = opt.ok && opt.exitBkk ? fmtHHMM(opt.exitBkk, true) : '—';
+      const bkkTime = isInbound ? opt.enterBkk : opt.exitBkk;
+      const exitStr = opt.ok && bkkTime ? fmtHHMM(bkkTime, true) : '—';
       const arrStr = opt.ok ? fmtHHMM(opt.arrive, true) : '—';
       const isBest = advice.best === idx && opt.ok;
       rows.push(
@@ -1291,11 +1444,7 @@
         badgesHtml;
 
       card.addEventListener('click', function () {
-        state.selectedRouteIndex = idx;
-        renderWaitAdvice();
-        renderRouteCards();
-        renderDepartureCurve();
-        renderRoutesOnMap(false);
+        selectRoute(idx);
       });
 
       els.routeCards.appendChild(card);
@@ -1337,11 +1486,7 @@
 
       const poly = L.polyline(latlngs, style).addTo(map);
       poly.on('click', function () {
-        state.selectedRouteIndex = idx;
-        renderWaitAdvice();
-        renderRouteCards();
-        renderDepartureCurve();
-        renderRoutesOnMap(false);
+        selectRoute(idx);
       });
       routeLayers.push(poly);
       allBounds.push(poly.getBounds());
@@ -1371,26 +1516,42 @@
 
     els.heatmapSection.classList.remove('hidden');
     const curveDistKm = route.tripKind === 'mixed' ? route.split.bkkKm : route.distanceKm;
-    const curve = BKK.departureCurve(curveDistKm, state.day);
+    // Inbound mixed trips: bars are the hour you REACH Bangkok, not the hour you leave home
+    const isInbound = route.tripKind === 'mixed' && route.split.outLeadMin > 0;
+    const bkkStart = isInbound && route.calc.ok ? route.calc.bkkStartDate : null;
+    const curveDay = bkkStart ? BKK.bangkokParts(bkkStart).dayName : state.day;
+    const curve = BKK.departureCurve(curveDistKm, curveDay);
     els.curveSection.classList.remove('hidden');
-    els.curveTitle.textContent =
-      route.tripKind === 'mixed'
-        ? 'Best time to leave — Bangkok part (' + state.day + ', ' + fmtKm(curveDistKm) + ' km)'
-        : 'Best time to leave (' + state.day + ', ' + route.distanceKm.toFixed(1) + ' km)';
+    els.curveChart.dataset.day = curveDay;
+    if (isInbound) {
+      els.curveTitle.textContent =
+        'Best time to reach Bangkok — Bangkok part (' + curveDay + ', ' + fmtKm(curveDistKm) + ' km)';
+    } else {
+      els.curveTitle.textContent =
+        route.tripKind === 'mixed'
+          ? 'Best time to leave — Bangkok part (' + curveDay + ', ' + fmtKm(curveDistKm) + ' km)'
+          : 'Best time to leave (' + curveDay + ', ' + route.distanceKm.toFixed(1) + ' km)';
+    }
     els.curveBasis.textContent = BKK.BASIS_TEXT;
 
     if (curve.bestIndex >= 0 && curve.worstIndex >= 0) {
       const bestEntry = curve.hours[curve.bestIndex];
       const worstEntry = curve.hours[curve.worstIndex];
       els.curveSummary.textContent =
-        'Best: leave ' + pad2(bestEntry.hour) + ':00 (' + Math.round(bestEntry.minutes) + ' min). ' +
+        'Best: ' + (isInbound ? 'reach Bangkok ' : 'leave ') +
+        pad2(bestEntry.hour) + ':00 (' + Math.round(bestEntry.minutes) + ' min). ' +
         'Worst: ' + pad2(worstEntry.hour) + ':00 (' + Math.round(worstEntry.minutes) + ' min).';
     } else {
       els.curveSummary.textContent = 'Trip exceeds the 05:00–23:59 iTIC data window for all departure hours.';
     }
 
     const { hour: chosenHour } = parseTimeInput(state.time);
-    const activeHour = route.calc.ok ? BKK.bangkokParts(route.departDate).hour : chosenHour;
+    let activeHour = chosenHour;
+    if (bkkStart) {
+      activeHour = BKK.bangkokParts(bkkStart).hour;
+    } else if (route.calc.ok && !isInbound) {
+      activeHour = BKK.bangkokParts(route.departDate).hour;
+    }
 
     // Build inline SVG bar chart
     const W = 608;
@@ -1417,7 +1578,7 @@
     };
 
     const parts = [];
-    parts.push('<svg class="curve-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Travel time by departure hour on ' + state.day + '">');
+    parts.push('<svg class="curve-svg" viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Travel time by ' + (isInbound ? 'Bangkok arrival' : 'departure') + ' hour on ' + curveDay + '">');
 
     // Horizontal grid lines (0, mid, top)
     [0, Math.round(yMax / 2), yMax].forEach(function (tick) {
@@ -1476,14 +1637,7 @@
 
     parts.push('</svg>');
     els.curveChart.innerHTML = parts.join('');
-
-    // Bar click sets time to HH:00 and re-plans
-    els.curveChart.querySelectorAll('.curve-bar').forEach(function (bar) {
-      bar.addEventListener('click', function () {
-        const hr = parseInt(bar.dataset.hour, 10);
-        setDayAndTime(state.day, pad2(hr) + ':00');
-      });
-    });
+    // Bar clicks are handled by a single delegated listener (see onCurveBarClick)
 
     // Compact two-row table
     const hrRow = ['<tr><th>Hour</th>'];
@@ -1620,21 +1774,47 @@
       chip.setAttribute('aria-pressed', String(active));
     });
     updateHeatmapHighlight();
-    if (state.hasPlanned && state.from && state.to && state.mode === 'leave') {
+    // Recompute in either mode so the results always match the time shown in the input
+    if (state.hasPlanned && state.from && state.to) {
       recomputeFromCache(false);
     }
   }
 
-  function setMode(mode) {
+  function setMode(mode, opts) {
     state.mode = mode;
     els.modeBtns.forEach(function (btn) {
       const active = btn.dataset.mode === mode;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     });
-    if (state.hasPlanned && state.from && state.to) {
+    // "Arrive by" a constantly ticking "now" makes no sense: freeze the shown time
+    if (mode === 'arrive' && state.isNowTime) {
+      state.isNowTime = false;
+      updateNowBtnState();
+    }
+    if (!(opts && opts.silent) && state.hasPlanned && state.from && state.to) {
       recomputeFromCache(false);
     }
+  }
+
+  // Curve bars are DEPARTURE hours (or Bangkok-entry hours for inbound trips),
+  // so a click always plans in "Leave at" mode — never as an arrival time.
+  function onCurveBarClick(hr) {
+    if (!Number.isInteger(hr)) return;
+    const day = els.curveChart.dataset.day || state.day;
+    if (state.mode !== 'leave') {
+      setMode('leave', { silent: true }); // setDayAndTime below recomputes once
+    }
+    const route = state.currentRoutes[state.selectedRouteIndex] || state.currentRoutes[0];
+    const leadMin = route && route.tripKind === 'mixed' ? route.split.outLeadMin || 0 : 0;
+    if (leadMin > 0) {
+      // Inbound: leave early enough to reach Bangkok at HH:00
+      const reach = BKK.bangkokDateForDayTime(day, hr, 0, new Date());
+      const dep = BKK.bangkokParts(new Date(reach.getTime() - leadMin * 60000));
+      setDayAndTime(dep.dayName, pad2(dep.hour) + ':' + pad2(dep.minute));
+      return;
+    }
+    setDayAndTime(day, pad2(hr) + ':00');
   }
 
   // ---------- Event Wiring & Initialization ----------
@@ -1667,10 +1847,11 @@
         }
       });
       f.input.addEventListener('input', function () {
-        // User edited text manually -> clear bound coords until they select a result
+        // User edited text manually -> clear bound coords (and the map pin) until they select a result
         if (state[field] && f.input.value !== state[field].name) {
           state[field] = null;
           updateSaveBar(field);
+          updateEndpointMarker(field);
         }
       });
     });
@@ -1740,6 +1921,49 @@
       cancelBtn.addEventListener('click', function () {
         f.saveInline.classList.add('hidden');
       });
+
+      // The name box sits inside the trip <form>: without this, Enter (or the mobile
+      // keyboard's "Go") submits the form and re-plans instead of saving the place.
+      f.saveName.addEventListener('keydown', function (ev) {
+        if (ev.isComposing) return;
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          confirmBtn.click();
+        } else if (ev.key === 'Escape') {
+          ev.preventDefault();
+          cancelBtn.click();
+        }
+      });
+    });
+
+    // "Log actual trip time" (personal calibration) + Reset
+    els.logTripBtn.addEventListener('click', function () {
+      if (els.logTripForm.classList.contains('hidden')) {
+        showLogTripMsg('');
+        openLogTrip();
+      } else {
+        closeLogTrip();
+      }
+    });
+    els.logTripSave.addEventListener('click', saveLoggedTrip);
+    els.logTripCancel.addEventListener('click', closeLogTrip);
+    els.logTripMin.addEventListener('keydown', function (ev) {
+      if (ev.isComposing) return;
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        saveLoggedTrip();
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault();
+        closeLogTrip();
+      }
+    });
+    els.calibReset.addEventListener('click', resetCalibration);
+
+    // Best-time chart: one delegated listener survives every SVG re-render
+    els.curveChart.addEventListener('click', function (ev) {
+      const bar = ev.target && ev.target.closest ? ev.target.closest('.curve-bar') : null;
+      if (!bar) return;
+      onCurveBarClick(parseInt(bar.getAttribute('data-hour'), 10));
     });
 
     // Mode segmented toggle

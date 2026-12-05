@@ -114,7 +114,9 @@
 
   /**
    * Parse "YYYY-MM-DD HH:MM:SS" (Bangkok UTC+7) into a Date object.
-   * Returns null if invalid.
+   * Returns null if invalid, including impossible calendar values such as the
+   * MySQL-style zero date "0000-00-00 00:00:00" or "2026-02-30" (which Date.UTC
+   * would otherwise silently roll over into a different, wrong date).
    */
   function parseBangkokTimestamp(str) {
     if (!str || typeof str !== 'string') return null;
@@ -126,6 +128,9 @@
     const hour = m[4] ? parseInt(m[4], 10) : 0;
     const minute = m[5] ? parseInt(m[5], 10) : 0;
     const second = m[6] ? parseInt(m[6], 10) : 0;
+    if (year < 1000 || month < 1 || month > 12 || day < 1) return null;
+    const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    if (day > daysInMonth || hour > 23 || minute > 59 || second > 59) return null;
     return new Date(Date.UTC(year, month - 1, day, hour - 7, minute, second));
   }
 
@@ -262,8 +267,11 @@
   /**
    * Search back from arriveDate in 5-minute steps for the latest departure
    * where departure + tripMinutes + buffer <= arriveDate.
+   * opts.calibration: logged trips (see calibrationFactor); when given, minutes are the
+   * model minutes x the learned factor and the buffer is computed on the adjusted minutes.
    */
-  function leaveBy(distanceKm, arriveDate) {
+  function leaveBy(distanceKm, arriveDate, opts) {
+    const calTrips = opts && opts.calibration;
     const arrDate = arriveDate instanceof Date ? arriveDate : new Date(arriveDate);
     if (Number.isNaN(arrDate.getTime())) {
       return { ok: false, reason: 'Invalid arrival time' };
@@ -290,13 +298,17 @@
         continue;
       }
 
-      const buf = bufferMinutes(trip.minutes);
-      const totalMin = trip.minutes + buf;
+      const cal = calibrationAt(calTrips, depDate);
+      const minutes = trip.minutes * (cal ? cal.factor : 1);
+      const buf = bufferMinutes(minutes);
+      const totalMin = minutes + buf;
       if (departMs + totalMin * 60000 <= arriveMs + 1e-6) {
         return {
           ok: true,
           departDate: depDate,
-          minutes: trip.minutes,
+          minutes,
+          modelMinutes: trip.minutes,
+          calibration: cal,
           buffer: buf,
           totalMinutes: totalMin,
           segments: trip.segments,
@@ -371,11 +383,209 @@
   }
 
   /**
+   * The ONE duration formatter used for every displayed trip time (answer card, route cards,
+   * "Go now or wait?" pills), so the same minutes can never be shown as two different numbers.
+   */
+  function formatDuration(mins) {
+    const total = Math.max(1, Math.round(mins));
+    if (total < 60) return total + ' min';
+    const h = Math.floor(total / 60);
+    const m = total % 60;
+    return m > 0 ? h + ' h ' + m + ' min' : h + ' h';
+  }
+
+  // ---------- Personal route calibration ("learn from real trips") ----------
+  //
+  // The user logs how long a real drive took. Each logged trip stores the model's Bangkok
+  // (iTIC) minutes, the outside-Bangkok empty-road minutes and the real minutes. The ratio
+  //   (actual - outside) / model
+  // says how much slower (or faster) the user's real traffic is than the city-wide model.
+  // Trips are grouped by corridor (same From and To within CALIB_MATCH_METERS, direction
+  // matters) and by hour band (weekday/weekend x time of day).
+
+  const CALIB_MATCH_METERS = 1000;
+  const CALIB_MAX_TRIPS = 30; // stored per corridor
+  const CALIB_WINDOW = 10; // most recent trips used for the factor
+  const CALIB_RATIO_MIN = 0.5;
+  const CALIB_RATIO_MAX = 4;
+  const CALIB_MAX_ACTUAL_MIN = 600;
+
+  const CALIB_PERIODS = [
+    { lo: 5, hi: 6, key: 'early', label: 'early morning' },
+    { lo: 7, hi: 9, key: 'am', label: 'morning rush' },
+    { lo: 10, hi: 15, key: 'mid', label: 'midday' },
+    { lo: 16, hi: 19, key: 'pm', label: 'evening rush' },
+    { lo: 20, hi: 23, key: 'eve', label: 'late evening' },
+  ];
+
+  /** Hour band of a date in Bangkok, e.g. 'wd-pm' (weekday evening rush) or 'we-mid'. */
+  function calibrationBand(date) {
+    const p = bangkokParts(date instanceof Date ? date : new Date(date));
+    const dayType = p.dayName === 'Sat' || p.dayName === 'Sun' ? 'we' : 'wd';
+    const period = CALIB_PERIODS.find(function (x) { return p.hour >= x.lo && p.hour <= x.hi; });
+    return dayType + '-' + (period ? period.key : 'night');
+  }
+
+  function calibrationBandLabel(bandKey) {
+    const parts = String(bandKey || '').split('-');
+    const day = parts[0] === 'we' ? 'weekend' : 'weekday';
+    const period = CALIB_PERIODS.find(function (x) { return x.key === parts[1]; });
+    return day + ' ' + (period ? period.label : 'night');
+  }
+
+  function isValidPoint(p) {
+    return Boolean(p) && Number.isFinite(p.lat) && Number.isFinite(p.lon);
+  }
+
+  function metersBetween(a, b) {
+    return pointToSegmentMeters(a.lat, a.lon, b.lat, b.lon, b.lat, b.lon);
+  }
+
+  /** Parse what the user typed as real trip minutes. Whole minutes 1..600, else null. */
+  function parseActualMinutes(input) {
+    const s = String(input == null ? '' : input).trim();
+    if (!/^\d+(\.\d+)?$/.test(s)) return null;
+    const n = Math.round(parseFloat(s));
+    return n >= 1 && n <= CALIB_MAX_ACTUAL_MIN ? n : null;
+  }
+
+  function sanitizeCalibrationTrip(t) {
+    if (!t || typeof t.band !== 'string') return null;
+    const modelMin = Number(t.modelMin);
+    const outMin = t.outMin == null ? 0 : Number(t.outMin);
+    const actualMin = Number(t.actualMin);
+    if (!Number.isFinite(modelMin) || modelMin <= 0) return null;
+    if (!Number.isFinite(outMin) || outMin < 0) return null;
+    if (!Number.isFinite(actualMin) || actualMin <= 0) return null;
+    return { band: t.band, modelMin, outMin, actualMin, at: Number.isFinite(t.at) ? t.at : 0 };
+  }
+
+  /** Sanitised deep copy of a calibration store (accepts the JSON string from localStorage). */
+  function parseCalibrationStore(raw) {
+    let data = raw;
+    if (typeof raw === 'string') {
+      try {
+        data = JSON.parse(raw);
+      } catch (_) {
+        data = null;
+      }
+    }
+    const out = { v: 1, corridors: [] };
+    if (!data || !Array.isArray(data.corridors)) return out;
+    data.corridors.forEach(function (c) {
+      if (!c || !isValidPoint(c.from) || !isValidPoint(c.to) || !Array.isArray(c.trips)) return;
+      const trips = c.trips.map(sanitizeCalibrationTrip).filter(Boolean).slice(-CALIB_MAX_TRIPS);
+      if (trips.length === 0) return;
+      out.corridors.push({
+        from: { lat: c.from.lat, lon: c.from.lon },
+        to: { lat: c.to.lat, lon: c.to.lon },
+        trips,
+      });
+    });
+    return out;
+  }
+
+  /** Closest stored corridor whose From AND To are both within maxMeters (same direction). */
+  function findCalibrationCorridor(store, from, to, maxMeters) {
+    const limit = maxMeters == null ? CALIB_MATCH_METERS : maxMeters;
+    if (!store || !Array.isArray(store.corridors) || !isValidPoint(from) || !isValidPoint(to)) return null;
+    let best = null;
+    let bestD = Infinity;
+    store.corridors.forEach(function (c) {
+      if (!isValidPoint(c.from) || !isValidPoint(c.to)) return;
+      const dFrom = metersBetween(from, c.from);
+      const dTo = metersBetween(to, c.to);
+      if (dFrom <= limit && dTo <= limit && dFrom + dTo < bestD) {
+        best = c;
+        bestD = dFrom + dTo;
+      }
+    });
+    return best;
+  }
+
+  /** Logged trips for the corridor matching from -> to ([] when none). */
+  function calibrationTripsFor(store, from, to) {
+    const c = findCalibrationCorridor(store, from, to);
+    return c ? c.trips.slice() : [];
+  }
+
+  /**
+   * Add one real trip. trip = { band, modelMin, outMin, actualMin, at }.
+   * Returns { ok, store } with a NEW store (input untouched), or { ok: false, reason, store }.
+   */
+  function logCalibrationTrip(store, from, to, trip) {
+    const next = parseCalibrationStore(store);
+    const clean = sanitizeCalibrationTrip(trip);
+    if (!clean || clean.actualMin > CALIB_MAX_ACTUAL_MIN) {
+      return { ok: false, reason: 'Invalid trip', store: next };
+    }
+    if (!isValidPoint(from) || !isValidPoint(to)) {
+      return { ok: false, reason: 'Invalid places', store: next };
+    }
+    const hit = findCalibrationCorridor(next, from, to);
+    if (hit) {
+      hit.trips = hit.trips.concat([clean]).slice(-CALIB_MAX_TRIPS);
+    } else {
+      next.corridors.push({ from: { lat: from.lat, lon: from.lon }, to: { lat: to.lat, lon: to.lon }, trips: [clean] });
+    }
+    return { ok: true, store: next };
+  }
+
+  /** Forget every logged trip for the corridor matching from -> to. Returns a NEW store. */
+  function resetCalibrationCorridor(store, from, to) {
+    const next = parseCalibrationStore(store);
+    const hit = findCalibrationCorridor(next, from, to);
+    if (hit) {
+      next.corridors = next.corridors.filter(function (c) { return c !== hit; });
+    }
+    return next;
+  }
+
+  /**
+   * Multiplier for the model's Bangkok (iTIC) minutes, learned from logged trips.
+   * Uses trips in the same hour band when there are any (scope 'band'), otherwise all trips on
+   * the corridor (scope 'route'). The mean ratio is shrunk toward 1 (prior weight 1 for a band
+   * match, 2 for the route-wide fallback) so one odd trip only moves the estimate part way.
+   * Returns { factor, count, scope, band } or null when nothing is logged.
+   */
+  function calibrationFactor(trips, bandKey) {
+    const valid = (Array.isArray(trips) ? trips : []).map(sanitizeCalibrationTrip).filter(Boolean);
+    if (valid.length === 0) return null;
+    const inBand = valid.filter(function (t) { return t.band === bandKey; });
+    const scope = inBand.length > 0 ? 'band' : 'route';
+    const use = (scope === 'band' ? inBand : valid).slice(-CALIB_WINDOW);
+    const prior = scope === 'band' ? 1 : 2;
+    let sum = 0;
+    use.forEach(function (t) {
+      const r = (t.actualMin - t.outMin) / t.modelMin;
+      sum += Math.min(CALIB_RATIO_MAX, Math.max(CALIB_RATIO_MIN, r));
+    });
+    return { factor: (sum + prior) / (use.length + prior), count: use.length, scope, band: bandKey };
+  }
+
+  // Calibration for the Bangkok part starting at `date` (null when no trips were passed).
+  function calibrationAt(trips, date) {
+    if (!Array.isArray(trips) || trips.length === 0) return null;
+    return calibrationFactor(trips, calibrationBand(date));
+  }
+
+  /** Google Maps driving directions URL with both endpoints as coordinates (null if invalid). */
+  function googleMapsDirUrl(from, to) {
+    if (!isValidPoint(from) || !isValidPoint(to)) return null;
+    const ll = function (p) { return p.lat.toFixed(6) + ',' + p.lon.toFixed(6); };
+    return 'https://www.google.com/maps/dir/?api=1&origin=' + ll(from) +
+      '&destination=' + ll(to) + '&travelmode=driving';
+  }
+
+  /**
    * "Go now or wait?" advisor.
    * Evaluates tripMinutes(distanceKm, fromDate + offset) for each offset (in minutes).
    * Options falling in 00:00–04:59 get ok:false and are excluded from best.
    * Ties in lowest minutes pick the earliest option.
-   * Optional opts: { outEmptyMin } for mixed trips (Bangkok part + outside-Bangkok empty-road minutes).
+   * Optional opts: { outEmptyMin, outLeadMin } for mixed trips (Bangkok part + outside-Bangkok
+   * empty-road minutes). outLeadMin is the part of outEmptyMin driven BEFORE reaching Bangkok
+   * (inbound trips, e.g. Hua Hin -> Bangkok); the Bangkok part is then timed from depart + outLeadMin.
+   * speedAtDepart / band describe the Bangkok traffic the trip actually meets (at Bangkok entry).
    */
   function waitAdvice(distanceKm, fromDate, offsets, opts) {
     let offs = [0, 30, 60, 90, 120];
@@ -391,6 +601,9 @@
         ? optionsObj.outEmptyMin
         : 0;
     const isMixed = outEmptyMin > 0;
+    const outLeadMin = isMixed ? clampLead(optionsObj.outLeadMin, outEmptyMin) : 0;
+    const isInbound = outLeadMin > 0;
+    const calTrips = optionsObj && optionsObj.calibration;
 
     const baseDate = fromDate instanceof Date ? fromDate : new Date(fromDate);
     const baseMs = baseDate.getTime();
@@ -401,18 +614,26 @@
     for (let i = 0; i < offs.length; i++) {
       const offsetMin = offs[i];
       const depart = new Date(baseMs + offsetMin * 60000);
-      const depParts = bangkokParts(depart);
-      const spd = speedAt(depParts.dayName, depParts.hour);
+      const enterBkk = new Date(depart.getTime() + outLeadMin * 60000);
+      const bkkParts = bangkokParts(enterBkk);
+      const spd = speedAt(bkkParts.dayName, bkkParts.hour);
       const b = band(spd);
-      const trip = tripMinutes(distanceKm, depart);
+      const trip = tripMinutes(distanceKm, enterBkk);
 
       if (trip.ok) {
-        const exitBkk = new Date(depart.getTime() + trip.minutes * 60000);
-        const arrive = isMixed ? new Date(exitBkk.getTime() + outEmptyMin * 60000) : exitBkk;
+        // Same calibration path as tripEstimate(), so "Now" equals the answer card exactly
+        const cal = calibrationAt(calTrips, enterBkk);
+        const minutes = trip.minutes * (cal ? cal.factor : 1);
+        const exitBkk = new Date(enterBkk.getTime() + minutes * 60000);
+        // Outside minutes still to drive after leaving Bangkok (all of them for outbound trips)
+        const arrive = isMixed ? new Date(exitBkk.getTime() + (outEmptyMin - outLeadMin) * 60000) : exitBkk;
         const entry = {
           offsetMin,
           depart,
-          minutes: trip.minutes,
+          minutes, // Bangkok (iTIC) minutes, calibrated when trips are logged
+          modelMinutes: trip.minutes,
+          totalMinutes: minutes + outEmptyMin, // door to door, same quantity as the answer card
+          calibration: cal,
           arrive,
           speedAtDepart: spd,
           band: b,
@@ -420,9 +641,10 @@
         };
         if (isMixed) {
           entry.exitBkk = exitBkk;
+          entry.enterBkk = enterBkk;
         }
         options.push(entry);
-        if (best === -1 || trip.minutes < options[best].minutes - 1e-12) {
+        if (best === -1 || minutes < options[best].minutes - 1e-12) {
           best = i;
         }
       } else {
@@ -430,6 +652,9 @@
           offsetMin,
           depart,
           minutes: null,
+          modelMinutes: null,
+          totalMinutes: null,
+          calibration: null,
           arrive: null,
           speedAtDepart: spd,
           band: spd == null ? band(null) : b,
@@ -437,6 +662,7 @@
         };
         if (isMixed) {
           entry.exitBkk = null;
+          entry.enterBkk = enterBkk;
         }
         options.push(entry);
       }
@@ -469,7 +695,13 @@
     const arrNow = formatBangkokHHMM(options[0].arrive, true);
 
     let text;
-    if (isMixed) {
+    if (isInbound) {
+      const enterBest = formatBangkokHHMM(options[best].enterBkk, true);
+      const enterNow = formatBangkokHHMM(options[0].enterBkk, true);
+      text =
+        'Wait until ' + waitUntil + ' - saves ' + savedWhole + ' min in Bangkok traffic (reach Bangkok ' +
+        enterBest + ' instead of ' + enterNow + '; arrive about ' + arrBest + ' instead of ' + arrNow + ').';
+    } else if (isMixed) {
       const exitBest = formatBangkokHHMM(options[best].exitBkk, true);
       const exitNow = formatBangkokHHMM(options[0].exitBkk, true);
       text =
@@ -561,6 +793,8 @@
     let bkkMeters = 0;
     let outMeters = 0;
     let outSeconds = 0;
+    let outLeadSeconds = 0; // outside-Bangkok driving before the first Bangkok step (inbound trips)
+    let seenBkk = false;
 
     const legs = osrmRoute && Array.isArray(osrmRoute.legs) ? osrmRoute.legs : [];
     for (let i = 0; i < legs.length; i++) {
@@ -572,9 +806,11 @@
         const mid = stepMidpoint(step);
         if (mid && isInBkkBox(mid.lat, mid.lon, BKK_BOX)) {
           bkkMeters += dist;
+          seenBkk = true;
         } else {
           outMeters += dist;
           outSeconds += dur;
+          if (!seenBkk) outLeadSeconds += dur;
         }
       }
     }
@@ -583,7 +819,14 @@
       bkkKm: bkkMeters / 1000,
       outKm: outMeters / 1000,
       outEmptyMin: outSeconds / 60,
+      outLeadMin: seenBkk ? outLeadSeconds / 60 : 0,
     };
+  }
+
+  // Outside minutes driven before reaching Bangkok, clamped to [0, outEmptyMin].
+  function clampLead(outLeadMin, outEmptyMin) {
+    if (!Number.isFinite(outLeadMin) || outLeadMin <= 0) return 0;
+    return Math.min(outLeadMin, outEmptyMin);
   }
 
   /**
@@ -591,8 +834,12 @@
    * - All inside Bangkok: iTIC tripMinutes(bkkKm, departDate)
    * - Mixed: iTIC tripMinutes(bkkKm, departDate) + outEmptyMin
    * - All outside Bangkok: outEmptyMin only (no iTIC speed data)
+   * For inbound mixed trips (split.outLeadMin > 0) the Bangkok part starts at
+   * departDate + outLeadMin, i.e. when the car actually reaches Bangkok.
+   * opts.calibration: logged trips; scales the Bangkok part by the learned factor for the hour
+   * band in which the Bangkok part starts (modelBkkMinutes keeps the unadjusted value).
    */
-  function tripEstimate(split, departDate) {
+  function tripEstimate(split, departDate, opts) {
     const bkkKm = split && Number.isFinite(split.bkkKm) ? split.bkkKm : 0;
     const outKm = split && Number.isFinite(split.outKm) ? split.outKm : 0;
     const outEmptyMin = split && Number.isFinite(split.outEmptyMin) ? split.outEmptyMin : 0;
@@ -610,7 +857,10 @@
     }
 
     const kind = outKm <= 1e-6 ? 'bangkok' : 'mixed';
-    const bkkRes = tripMinutes(bkkKm, departDate);
+    const outLeadMin = kind === 'mixed' ? clampLead(split.outLeadMin, outEmptyMin) : 0;
+    const departMs = (departDate instanceof Date ? departDate : new Date(departDate)).getTime();
+    const bkkStartDate = new Date(departMs + outLeadMin * 60000);
+    const bkkRes = tripMinutes(bkkKm, bkkStartDate);
     if (!bkkRes.ok) {
       return {
         kind,
@@ -618,21 +868,97 @@
         reason: bkkRes.reason,
         bkkMinutes: null,
         outMinutes: outEmptyMin,
+        outLeadMin,
         totalMinutes: null,
         minutes: null,
         segments: [],
       };
     }
 
-    const totalMinutes = bkkRes.minutes + (kind === 'mixed' ? outEmptyMin : 0);
+    const cal = calibrationAt(opts && opts.calibration, bkkStartDate);
+    const bkkMinutes = bkkRes.minutes * (cal ? cal.factor : 1);
+    const totalMinutes = bkkMinutes + (kind === 'mixed' ? outEmptyMin : 0);
     return {
       kind,
       ok: true,
-      bkkMinutes: bkkRes.minutes,
+      bkkMinutes,
+      modelBkkMinutes: bkkRes.minutes,
+      calibration: cal,
       outMinutes: kind === 'mixed' ? outEmptyMin : 0,
+      outLeadMin,
+      bkkStartDate,
       totalMinutes,
       minutes: totalMinutes,
       segments: bkkRes.segments,
+    };
+  }
+
+  /**
+   * "Arrive by" counterpart of tripEstimate for a splitRoute() result.
+   * The 30% buffer applies to the Bangkok (iTIC) part only. Outbound trips drive the
+   * Bangkok part first; inbound trips (outLeadMin > 0) drive outLeadMin outside first.
+   * Returns tripEstimate-shaped object plus { departDate, bkkStartDate, buffer }.
+   * opts.calibration is passed through to leaveBy().
+   */
+  function leaveByEstimate(split, arriveDate, opts) {
+    const arr = arriveDate instanceof Date ? arriveDate : new Date(arriveDate);
+    if (Number.isNaN(arr.getTime())) {
+      return { ok: false, reason: 'Invalid arrival time', bkkMinutes: null, totalMinutes: null, minutes: null, segments: [] };
+    }
+    const bkkKm = split && Number.isFinite(split.bkkKm) ? split.bkkKm : 0;
+    const outKm = split && Number.isFinite(split.outKm) ? split.outKm : 0;
+    const outEmptyMin = split && Number.isFinite(split.outEmptyMin) ? split.outEmptyMin : 0;
+
+    if (bkkKm <= 1e-6) {
+      const departDate = new Date(arr.getTime() - outEmptyMin * 60000);
+      return {
+        kind: 'outside',
+        ok: true,
+        departDate,
+        bkkMinutes: 0,
+        outMinutes: outEmptyMin,
+        outLeadMin: 0,
+        buffer: 0,
+        totalMinutes: outEmptyMin,
+        minutes: outEmptyMin,
+        segments: [],
+      };
+    }
+
+    const kind = outKm <= 1e-6 ? 'bangkok' : 'mixed';
+    const outMinutes = kind === 'mixed' ? outEmptyMin : 0;
+    const outLeadMin = kind === 'mixed' ? clampLead(split.outLeadMin, outEmptyMin) : 0;
+    const outTrailMin = outMinutes - outLeadMin;
+
+    const lb = leaveBy(bkkKm, new Date(arr.getTime() - outTrailMin * 60000), opts);
+    if (!lb.ok) {
+      return {
+        kind,
+        ok: false,
+        reason: lb.reason,
+        bkkMinutes: null,
+        outMinutes,
+        outLeadMin,
+        totalMinutes: null,
+        minutes: null,
+        segments: [],
+      };
+    }
+
+    return {
+      kind,
+      ok: true,
+      departDate: new Date(lb.departDate.getTime() - outLeadMin * 60000),
+      bkkStartDate: lb.departDate,
+      bkkMinutes: lb.minutes,
+      modelBkkMinutes: lb.modelMinutes,
+      calibration: lb.calibration,
+      outMinutes,
+      outLeadMin,
+      buffer: lb.buffer,
+      totalMinutes: lb.minutes + outMinutes,
+      minutes: lb.minutes + outMinutes,
+      segments: lb.segments,
     };
   }
 
@@ -733,7 +1059,60 @@
     matches.sort(function (a, b) {
       return a.distanceMeters - b.distanceMeters;
     });
-    return matches;
+    // Dedupe AFTER filtering so an expired/far copy can never hide the active, nearby one
+    return dedupeIncidents(matches);
+  }
+
+  function normalizeIncidentTitle(title) {
+    return String(title == null ? '' : title).toLowerCase().replace(/\s+/g, ' ').trim();
+  }
+
+  /**
+   * Remove repeated reports of the same incident, keeping the first copy (order preserved).
+   * Two entries are the same incident when they share an eid, OR when they have the same
+   * title (case/whitespace-insensitive), lie within opts.maxMeters (default 50 m) of each
+   * other and started within opts.maxStartDiffMin (default 60 min) of each other (a missing
+   * start time does not block a match). Once a copy is dropped its eid is remembered too.
+   */
+  function dedupeIncidents(incidents, opts) {
+    if (!Array.isArray(incidents)) return [];
+    const maxMeters = opts && Number.isFinite(opts.maxMeters) ? opts.maxMeters : 50;
+    const maxStartMs = (opts && Number.isFinite(opts.maxStartDiffMin) ? opts.maxStartDiffMin : 60) * 60000;
+    const seenIds = new Set();
+    const byTitle = new Map(); // normalized title -> kept [{ lat, lon, startMs }]
+    const kept = [];
+
+    for (let i = 0; i < incidents.length; i++) {
+      const inc = incidents[i];
+      if (!inc) continue;
+      const id = inc.eid != null && String(inc.eid) !== '' ? String(inc.eid) : null;
+      if (id && seenIds.has(id)) continue;
+
+      const title = normalizeIncidentTitle(inc.title);
+      const lat = parseFloat(inc.latitude);
+      const lon = parseFloat(inc.longitude);
+      const start = parseBangkokTimestamp(inc.start);
+      const startMs = start ? start.getTime() : null;
+      const hasPos = Number.isFinite(lat) && Number.isFinite(lon);
+
+      let dup = false;
+      if (title && hasPos && byTitle.has(title)) {
+        dup = byTitle.get(title).some(function (k) {
+          if (metersBetween({ lat, lon }, k) > maxMeters) return false;
+          if (startMs != null && k.startMs != null && Math.abs(startMs - k.startMs) > maxStartMs) return false;
+          return true;
+        });
+      }
+
+      if (id) seenIds.add(id);
+      if (dup) continue;
+      kept.push(inc);
+      if (title && hasPos) {
+        if (!byTitle.has(title)) byTitle.set(title, []);
+        byTitle.get(title).push({ lat, lon, startMs });
+      }
+    }
+    return kept;
   }
 
   /**
@@ -795,8 +1174,21 @@
     VIEWBOX,
     SPEED,
     PRESETS,
+    CALIB_MATCH_METERS,
     bangkokParts,
     formatBangkokHHMM,
+    formatDuration,
+    calibrationBand,
+    calibrationBandLabel,
+    parseActualMinutes,
+    parseCalibrationStore,
+    findCalibrationCorridor,
+    calibrationTripsFor,
+    logCalibrationTrip,
+    resetCalibrationCorridor,
+    calibrationFactor,
+    googleMapsDirUrl,
+    dedupeIncidents,
     parseBangkokTimestamp,
     bangkokDateForDayTime,
     speedAt,
@@ -810,6 +1202,7 @@
     stepMidpoint,
     splitRoute,
     tripEstimate,
+    leaveByEstimate,
     pointToSegmentMeters,
     isIncidentActive,
     isIncidentInViewbox,

@@ -136,9 +136,12 @@ a {
 }
 
 @media (min-width: 960px) {
+  /* 100dvh (with 100vh fallback): on tablet browsers 100vh includes the area under
+     the toolbar, which cut off the bottom of the sidebar and map */
   .app-shell {
     flex-direction: row;
     height: 100vh;
+    height: 100dvh;
     overflow: hidden;
   }
 
@@ -146,6 +149,7 @@ a {
     width: 430px;
     flex: 0 0 430px;
     height: 100vh;
+    height: 100dvh;
     overflow-y: auto;
     border-right: 1px solid var(--border);
     padding: 16px;
@@ -154,6 +158,7 @@ a {
   .map-pane {
     flex: 1 1 auto;
     height: 100vh;
+    height: 100dvh;
     border-top: none;
     min-height: 0;
   }
@@ -303,7 +308,8 @@ a {
 
 .compact-input {
   min-height: 40px;
-  font-size: 0.92rem;
+  /* >= 16px: iOS Safari auto-zooms the whole page when focusing smaller inputs */
+  font-size: 1rem;
 }
 
 .compact-btn {
@@ -624,6 +630,79 @@ a {
   color: var(--text-muted);
 }
 
+/* Answer card actions: Google Maps link + "Log actual trip time" (wrap, never overflow) */
+.answer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  margin: 8px 0 4px;
+}
+
+.gmaps-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 40px;
+  max-width: 100%;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 0.88rem;
+  font-weight: 700;
+  text-decoration: none;
+}
+
+.gmaps-btn:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.log-trip {
+  margin: 4px 0;
+  min-width: 0;
+}
+
+.log-trip-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 0.88rem;
+  color: var(--text-muted);
+}
+
+.log-trip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.log-trip-input {
+  width: 6.5em;
+  min-width: 0;
+  flex: 0 1 auto;
+}
+
+.calib-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
+  margin: 0 0 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--accent-soft);
+  font-size: 0.88rem;
+  overflow-wrap: anywhere;
+}
+
+.calib-reset {
+  min-height: 32px;
+  padding: 2px 4px;
+}
+
 .avoid-list {
   margin: 8px 0;
   padding: 10px;
@@ -708,11 +787,13 @@ a {
   line-height: 1.15;
 }
 
+/* Allowed to wrap ("125" / "min"): with nowrap, 3-digit minutes overflowed the
+   pill on ~320–360px phones where each of the 5 pills is under 56px wide */
 .wait-pill-min {
   font-size: 0.8rem;
   font-weight: 800;
   line-height: 1.15;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .wait-table td:first-child,
@@ -932,13 +1013,17 @@ a {
   font-weight: 600;
 }
 
-.heatmap-table tbody th {
+/* Sticky "Day" column (header cell too). z-index must stay above the selected
+   cell (.hm-cell-btn.is-selected, z-index 3) or that cell slides over the day
+   labels when the table is scrolled sideways on mobile. */
+.heatmap-table tbody th,
+.heatmap-table thead th:first-child {
   padding: 4px 6px;
   background: var(--surface-alt);
   font-weight: 700;
   position: sticky;
   left: 0;
-  z-index: 2;
+  z-index: 4;
 }
 
 .hm-cell-btn {

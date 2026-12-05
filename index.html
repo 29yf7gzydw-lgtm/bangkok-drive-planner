@@ -112,7 +112,24 @@
         </div>
         <p class="answer-verdict" id="answer-verdict"></p>
         <p class="answer-osrm" id="answer-osrm"></p>
+        <div class="calib-note hidden" id="calib-note">
+          <span class="calib-text" id="calib-text"></span>
+          <button type="button" class="text-btn calib-reset" id="calib-reset">Reset</button>
+        </div>
         <div class="avoid-list hidden" id="answer-avoid"></div>
+        <div class="answer-actions">
+          <a class="gmaps-btn" id="answer-gmaps" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps ↗</a>
+          <button type="button" class="text-btn" id="log-trip-btn" aria-expanded="false" aria-controls="log-trip-form">Log actual trip time</button>
+        </div>
+        <div class="log-trip hidden" id="log-trip-form">
+          <label class="log-trip-label" for="log-trip-min">How many minutes did this drive really take?</label>
+          <div class="log-trip-row">
+            <input type="number" class="text-input compact-input log-trip-input" id="log-trip-min" inputmode="numeric" min="1" max="600" step="1" placeholder="min">
+            <button type="button" class="btn-secondary compact-btn" id="log-trip-save">Save</button>
+            <button type="button" class="btn-ghost compact-btn" id="log-trip-cancel">Cancel</button>
+          </div>
+        </div>
+        <p class="field-msg hidden" id="log-trip-msg" role="status"></p>
         <p class="basis-line" id="answer-basis"></p>
       </section>
 
