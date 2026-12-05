@@ -14,7 +14,7 @@
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="app-shell">
+  <div class="app-shell" id="app-shell">
     <aside class="sidebar" aria-label="Trip planner and results">
       <header class="app-header">
         <h1>Bangkok Drive Planner</h1>
@@ -34,8 +34,12 @@
                 type="text"
                 id="from-input"
                 class="text-input"
-                placeholder="Search place or road, or pick ⭐ / 📍"
+                placeholder="Search place, BTS/MRT station, or pick ⭐ / 📍"
                 aria-label="From location"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded="false"
+                aria-controls="from-dropdown"
               >
               <button type="button" class="icon-btn" id="from-search-btn" title="Search place" aria-label="Search From place">🔍</button>
               <button type="button" class="icon-btn" id="from-saved-btn" title="Saved places" aria-label="Saved From places" aria-expanded="false">⭐</button>
@@ -66,8 +70,12 @@
                 type="text"
                 id="to-input"
                 class="text-input"
-                placeholder="Search destination, or pick ⭐ / 📍"
+                placeholder="Search destination, BTS/MRT station, or pick ⭐ / 📍"
                 aria-label="To location"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded="false"
+                aria-controls="to-dropdown"
               >
               <button type="button" class="icon-btn" id="to-search-btn" title="Search place" aria-label="Search To place">🔍</button>
               <button type="button" class="icon-btn" id="to-saved-btn" title="Saved places" aria-label="Saved To places" aria-expanded="false">⭐</button>
@@ -111,6 +119,10 @@
           <div class="answer-time" id="answer-time"></div>
           <span class="band-chip" id="answer-band"></span>
         </div>
+        <div class="nav-actions hidden" id="answer-nav">
+          <a class="gmaps-btn" id="answer-gmaps" href="#" target="_blank" rel="noopener noreferrer">Navigate in Google Maps ↗</a>
+          <a class="waze-btn" id="answer-waze" href="#" target="_blank" rel="noopener noreferrer">Waze ↗</a>
+        </div>
         <p class="answer-verdict" id="answer-verdict"></p>
         <p class="answer-osrm" id="answer-osrm"></p>
         <p class="holiday-note hidden" id="holiday-note" role="note"></p>
@@ -120,7 +132,6 @@
         </div>
         <div class="avoid-list hidden" id="answer-avoid"></div>
         <div class="answer-actions">
-          <a class="gmaps-btn" id="answer-gmaps" href="#" target="_blank" rel="noopener noreferrer">Open in Google Maps ↗</a>
           <button type="button" class="text-btn" id="log-trip-btn" aria-expanded="false" aria-controls="log-trip-form">Log actual trip time</button>
         </div>
         <div class="log-trip hidden" id="log-trip-form">
@@ -134,6 +145,9 @@
         <p class="field-msg hidden" id="log-trip-msg" role="status"></p>
         <p class="basis-line" id="answer-basis"></p>
       </section>
+
+      <!-- Mobile map mount point (below 900px, map moves directly under the answer card) -->
+      <div class="mobile-map-slot" id="mobile-map-slot"></div>
 
       <!-- B2. Go now or wait? -->
       <section class="card wait-card hidden" id="wait-section" aria-live="polite" aria-label="Go now or wait">
@@ -190,7 +204,12 @@
           <a href="https://iticfoundation.org" target="_blank" rel="noopener noreferrer">iTIC Foundation</a> ·
           <a href="https://event.longdo.com/feed/json" target="_blank" rel="noopener noreferrer">Longdo events feed</a> ·
           <a href="https://project-osrm.org" target="_blank" rel="noopener noreferrer">OSRM</a> ·
-          <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap / Nominatim</a>
+          <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer">OpenStreetMap</a>
+        </div>
+        <div class="footer-sources">
+          Search:
+          <a href="https://photon.komoot.io" target="_blank" rel="noopener noreferrer">Photon (komoot)</a> ·
+          <a href="https://nominatim.openstreetmap.org" target="_blank" rel="noopener noreferrer">Nominatim</a>
         </div>
         <p class="basis-line" id="footer-basis"></p>
         <p class="footer-meta">Data window 05:00–23:00 (Asia/Bangkok, UTC+7)</p>
@@ -198,15 +217,18 @@
     </aside>
 
     <!-- F. Map -->
-    <main class="map-pane" aria-label="Bangkok route and incident map">
+    <main class="map-pane" id="map-pane" aria-label="Bangkok route and incident map">
       <div class="map-toolbar">
         <div class="incident-status" id="incident-status" role="status">Loading Bangkok incidents…</div>
-        <a
-          class="live-map-btn"
-          href="https://traffic.longdo.com"
-          target="_blank"
-          rel="noopener noreferrer"
-        >Live traffic map ↗</a>
+        <div class="map-toolbar-actions">
+          <button type="button" class="map-expand-btn" id="map-expand-btn" aria-pressed="false">⤢ Bigger map</button>
+          <a
+            class="live-map-btn"
+            href="https://traffic.longdo.com"
+            target="_blank"
+            rel="noopener noreferrer"
+          >Live traffic map ↗</a>
+        </div>
       </div>
       <div class="pick-banner hidden" id="pick-banner" role="status"></div>
       <div id="map" class="map-canvas"></div>

@@ -62,11 +62,23 @@ export class FakeElement {
   set textContent(v) { this._text = String(v); this._html = ''; this.children = []; }
   get innerHTML() { return this._html; }
   set innerHTML(v) { this._html = String(v); this._text = ''; this.children = []; }
-  appendChild(c) { c.parentNode = this; this.children.push(c); return c; }
+  appendChild(c) {
+    if (c.parentNode && Array.isArray(c.parentNode.children)) {
+      const idx = c.parentNode.children.indexOf(c);
+      if (idx >= 0) c.parentNode.children.splice(idx, 1);
+    }
+    c.parentNode = this;
+    this.children.push(c);
+    return c;
+  }
   setAttribute(k, v) {
     this.attributes[k] = String(v);
     if (k.startsWith('data-')) this.dataset[camel(k.slice(5))] = String(v);
     if (k === 'class') this.className = v;
+  }
+  removeAttribute(k) {
+    delete this.attributes[k];
+    if (k.startsWith('data-')) delete this.dataset[camel(k.slice(5))];
   }
   getAttribute(k) {
     if (k.startsWith('data-') && this.dataset[camel(k.slice(5))] !== undefined) return this.dataset[camel(k.slice(5))];
@@ -133,12 +145,14 @@ function makeLeaflet() {
     );
   const container = { style: {} };
   const mapObj = {
+    invalidateSizeCalls: 0,
+    fitBoundsCalls: 0,
     setView() { return this; },
     on() { return this; },
     getContainer() { return container; },
     removeLayer(l) { layers.delete(l); },
-    fitBounds() {},
-    invalidateSize() {},
+    fitBounds() { this.fitBoundsCalls++; },
+    invalidateSize() { this.invalidateSizeCalls++; },
   };
   const L = {
     map: () => mapObj,
@@ -148,7 +162,7 @@ function makeLeaflet() {
     divIcon: (o) => o,
     polyline: (latlngs, style) => layer({ kind: 'polyline', latlngs, style }),
   };
-  return { L, layers };
+  return { L, layers, mapObj };
 }
 
 // Date whose no-argument form (and Date.now) is frozen at nowMs; everything else is a real Date
@@ -195,22 +209,43 @@ export function bootApp(opts) {
   };
 
   const intervals = [];
-  const { L, layers } = makeLeaflet();
+  const scale = Number.isFinite(options.timeScale) ? options.timeScale : 1;
+  const timers = new Map();
+  let nextTimerId = 1;
+  const ctxSetTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    const handle = setTimeout(() => {
+      timers.delete(id);
+      fn();
+    }, (ms || 0) * scale);
+    if (handle && typeof handle.unref === 'function') handle.unref();
+    timers.set(id, { fn, ms, handle });
+    return id;
+  };
+  const ctxClearTimeout = (id) => {
+    const t = timers.get(id);
+    if (t) {
+      clearTimeout(t.handle);
+      timers.delete(id);
+    }
+  };
+  const winListeners = {};
+  const { L, layers, mapObj } = makeLeaflet();
   const fetchImpl = options.fetch || (async () => ({ ok: true, status: 200, json: async () => [] }));
 
-  const scale = Number.isFinite(options.timeScale) ? options.timeScale : 1;
   const ctx = {
     console,
-    setTimeout: (fn, ms, ...args) => setTimeout(fn, (ms || 0) * scale, ...args),
-    clearTimeout,
     AbortController,
+    setTimeout: ctxSetTimeout,
+    clearTimeout: ctxClearTimeout,
     setInterval: (fn, ms) => { intervals.push({ fn, ms }); return intervals.length; },
+    addEventListener: (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); },
     document,
     localStorage,
-    innerWidth: 1280,
+    innerWidth: options.innerWidth != null ? options.innerWidth : 1280,
     location: { protocol: options.protocol || 'file:' },
     L,
-    fetch: (url) => Promise.resolve().then(() => fetchImpl(String(url))),
+    fetch: (url, init) => Promise.resolve().then(() => fetchImpl(String(url), init)),
     navigator: {
       onLine: options.online !== false,
       geolocation: options.geolocation
@@ -231,6 +266,7 @@ export function bootApp(opts) {
     ctx,
     $,
     layers,
+    mapObj,
     store,
     intervals,
     // Fire a document-level event (e.g. 'visibilitychange') at the app's listeners
@@ -242,6 +278,26 @@ export function bootApp(opts) {
       $(field + '-saved-btn').click();
       const picks = $(field + '-dropdown').querySelectorAll('.dropdown-pick');
       picks[index].click();
+    },
+    typeInput(field, text) {
+      const inp = $(field + '-input');
+      inp.value = text;
+      inp.dispatchEvent(makeEvent('input'));
+    },
+    pendingTimers() {
+      return [...timers.values()].map((t) => ({ ms: t.ms }));
+    },
+    flushTimers() {
+      const pending = [...timers.entries()];
+      pending.forEach(([id, t]) => {
+        clearTimeout(t.handle);
+        timers.delete(id);
+        t.fn();
+      });
+    },
+    resize(width) {
+      ctx.innerWidth = width;
+      (winListeners.resize || []).forEach((fn) => fn(makeEvent('resize')));
     },
     setTime(hhmm) {
       $('time-input').value = hhmm;
@@ -268,6 +324,22 @@ export function bootApp(opts) {
 // Let pending fetch()/json() promises and planDrive() settle
 export function settle() {
   return new Promise((r) => setTimeout(r, 5));
+}
+
+export function photonResponse(features) {
+  return {
+    ok: true,
+    status: 200,
+    json: async () => ({ type: 'FeatureCollection', features: features || [] }),
+  };
+}
+
+export function photonFeature(name, lat, lon, props) {
+  return {
+    type: 'Feature',
+    geometry: { type: 'Point', coordinates: [lon, lat] },
+    properties: Object.assign({ name }, props || {}),
+  };
 }
 
 export function osrmResponse(routes) {

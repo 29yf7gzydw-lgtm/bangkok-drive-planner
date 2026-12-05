@@ -8,8 +8,11 @@
   }
 
   const STORAGE_KEY = 'bkkdp.places';
+  const RECENT_STORAGE_KEY = 'bkkdp.recent';
   const CALIB_STORAGE_KEY = 'bkkdp.calibration';
   const LAST_TRIP_KEY = 'bkkdp.lastTrip';
+  const PHOTON_DEBOUNCE_MS = 350;
+  const MOBILE_BREAKPOINT_PX = 900;
   // accept-language=en: English names where OSM has them (UI is English); Thai otherwise
   const NOMINATIM_BKK_URL =
     'https://nominatim.openstreetmap.org/search?format=jsonv2&accept-language=en,th&countrycodes=th&viewbox=100.30,14.10,100.95,13.45&bounded=1&limit=5&q=';
@@ -90,6 +93,10 @@
 
   // DOM refs
   const els = {
+    appShell: document.getElementById('app-shell'),
+    mobileMapSlot: document.getElementById('mobile-map-slot'),
+    mapPane: document.getElementById('map-pane'),
+    mapExpandBtn: document.getElementById('map-expand-btn'),
     form: document.getElementById('trip-form'),
     fromInput: document.getElementById('from-input'),
     toInput: document.getElementById('to-input'),
@@ -130,7 +137,9 @@
     answerAvoid: document.getElementById('answer-avoid'),
     holidayNote: document.getElementById('holiday-note'),
     answerBasis: document.getElementById('answer-basis'),
+    answerNav: document.getElementById('answer-nav'),
     answerGmaps: document.getElementById('answer-gmaps'),
+    answerWaze: document.getElementById('answer-waze'),
     calibNote: document.getElementById('calib-note'),
     calibText: document.getElementById('calib-text'),
     calibReset: document.getElementById('calib-reset'),
@@ -166,6 +175,12 @@
     incidentStatus: document.getElementById('incident-status'),
     pickBanner: document.getElementById('pick-banner'),
     map: document.getElementById('map'),
+  };
+
+  // Per-field search debounce, AbortController, and listbox highlight state
+  const fieldSearch = {
+    from: { timer: null, controller: null, lastPhotonAt: 0, activeIndex: -1 },
+    to: { timer: null, controller: null, lastPhotonAt: 0, activeIndex: -1 },
   };
 
   // Leaflet map objects
@@ -332,6 +347,31 @@
     }
   }
 
+  // ---------- Recent Places (localStorage: bkkdp.recent) ----------
+
+  function loadRecentPlaces() {
+    try {
+      return BKK.parseRecentPlaces(window.localStorage.getItem(RECENT_STORAGE_KEY));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveRecentPlaces(list) {
+    try {
+      window.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(list));
+    } catch (_) {
+      // Ignore storage quota / private mode errors
+    }
+  }
+
+  function recordRecentTrip(from, to) {
+    let recent = loadRecentPlaces();
+    recent = BKK.addRecentPlace(recent, from);
+    recent = BKK.addRecentPlace(recent, to);
+    saveRecentPlaces(recent);
+  }
+
   // ---------- Personal route calibration (localStorage) ----------
 
   function loadCalibration() {
@@ -411,10 +451,18 @@
   }
 
   function closeDropdowns() {
-    els.fromDropdown.classList.add('hidden');
-    els.toDropdown.classList.add('hidden');
-    els.fromSavedBtn.setAttribute('aria-expanded', 'false');
-    els.toSavedBtn.setAttribute('aria-expanded', 'false');
+    ['from', 'to'].forEach(function (field) {
+      const f = fieldEls(field);
+      f.dropdown.classList.add('hidden');
+      f.savedBtn.setAttribute('aria-expanded', 'false');
+      f.input.setAttribute('aria-expanded', 'false');
+      if (typeof f.input.removeAttribute === 'function') {
+        f.input.removeAttribute('aria-activedescendant');
+      } else {
+        f.input.setAttribute('aria-activedescendant', '');
+      }
+      fieldSearch[field].activeIndex = -1;
+    });
   }
 
   function showFormError(msg, retryFn) {
@@ -451,6 +499,7 @@
   function setPlace(field, place, opts) {
     const options = opts || {};
     cancelPendingPlan();
+    cancelPendingSearch(field);
     state[field] = place;
     const f = fieldEls(field);
     f.input.value = place ? place.name : '';
@@ -461,6 +510,31 @@
 
     if (options.replan && state.from && state.to && state.hasPlanned) {
       planDrive();
+    }
+  }
+
+  // ---------- Responsive Map Placement & Expand Toggle ----------
+
+  function setMapExpanded(expanded) {
+    if (!els.mapPane || !els.mapExpandBtn) return;
+    const on = Boolean(expanded);
+    els.mapPane.classList.toggle('is-expanded', on);
+    els.mapExpandBtn.setAttribute('aria-pressed', String(on));
+    els.mapExpandBtn.textContent = on ? '⤡ Smaller map' : '⤢ Bigger map';
+    if (map) map.invalidateSize();
+  }
+
+  function placeMapForViewport() {
+    if (!els.mapPane || !els.mobileMapSlot || !els.appShell) return;
+    const isMobile = window.innerWidth < MOBILE_BREAKPOINT_PX;
+    const target = isMobile ? els.mobileMapSlot : els.appShell;
+    if (els.mapPane.parentNode !== target) {
+      target.appendChild(els.mapPane);
+      if (!isMobile && els.mapPane.classList.contains('is-expanded')) {
+        setMapExpanded(false);
+      } else if (map) {
+        map.invalidateSize();
+      }
     }
   }
 
@@ -535,7 +609,7 @@
       const types = ['accident', 'fire', 'flood', 'diversion', 'roadclosed', 'other'];
       // Collapsible so it never covers much of the small phone map; open on desktop
       div.innerHTML =
-        '<details' + (window.innerWidth >= 960 ? ' open' : '') + '><summary>Legend</summary>' +
+        '<details' + (window.innerWidth >= MOBILE_BREAKPOINT_PX ? ' open' : '') + '><summary>Legend</summary>' +
         '<div class="map-legend-row"><span class="legend-line legend-line-rec"></span>Recommended</div>' +
         '<div class="map-legend-row"><span class="legend-line legend-line-alt"></span>Alternative</div>' +
         types.map(function (k) {
@@ -624,22 +698,347 @@
     els.pickBanner.classList.remove('hidden');
 
     // On mobile, bring the map into view so user can tap it immediately
-    if (window.innerWidth < 960) {
+    if (window.innerWidth < MOBILE_BREAKPOINT_PX) {
       document.getElementById('map').scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }
 
-  // ---------- Nominatim Place Search (max 1 req/s, submit only, BKK-first + Thailand fallback) ----------
+  // ---------- Place Search: Photon Typeahead + Nominatim Fallback + Listbox Navigation ----------
 
   let nominatimQueue = Promise.resolve();
   const searchSeq = { from: 0, to: 0 };
+
+  function cancelPendingSearch(field) {
+    const fs = fieldSearch[field];
+    if (fs.timer != null) {
+      window.clearTimeout(fs.timer);
+      fs.timer = null;
+    }
+    if (fs.abortTimer != null) {
+      window.clearTimeout(fs.abortTimer);
+      fs.abortTimer = null;
+    }
+    if (fs.controller) {
+      try { fs.controller.abort(); } catch (_) {}
+      fs.controller = null;
+    }
+  }
+
+  function getDropdownOptions(field) {
+    return fieldEls(field).dropdown.querySelectorAll('.dropdown-pick');
+  }
+
+  function setActiveOption(field, index) {
+    const f = fieldEls(field);
+    const fs = fieldSearch[field];
+    const options = getDropdownOptions(field);
+    const valid = index >= 0 && index < options.length;
+    fs.activeIndex = valid ? index : -1;
+
+    options.forEach(function (opt, i) {
+      const active = valid && i === index;
+      opt.classList.toggle('is-active', active);
+      opt.setAttribute('aria-selected', String(active));
+    });
+
+    if (valid && options[index].id) {
+      f.input.setAttribute('aria-activedescendant', options[index].id);
+    } else if (typeof f.input.removeAttribute === 'function') {
+      f.input.removeAttribute('aria-activedescendant');
+    } else {
+      f.input.setAttribute('aria-activedescendant', '');
+    }
+  }
+
+  function finalizeListbox(field) {
+    const f = fieldEls(field);
+    const options = getDropdownOptions(field);
+    options.forEach(function (opt, idx) {
+      opt.id = field + '-opt-' + idx;
+      opt.setAttribute('role', 'option');
+      opt.setAttribute('aria-selected', 'false');
+    });
+    setActiveOption(field, -1);
+    f.dropdown.classList.remove('hidden');
+    f.input.setAttribute('aria-expanded', 'true');
+  }
+
+  function makeThailandActionRow(field, query) {
+    const moreRow = document.createElement('div');
+    moreRow.className = 'dropdown-item dropdown-action';
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'dropdown-pick dropdown-th-btn';
+    moreBtn.textContent = 'Not here? Search all of Thailand';
+    moreBtn.addEventListener('click', function (ev) {
+      ev.stopPropagation();
+      moreBtn.disabled = true;
+      moreBtn.textContent = 'Searching all of Thailand…';
+      searchNominatimThailand(field, query);
+    });
+    moreRow.appendChild(moreBtn);
+    return moreRow;
+  }
+
+  function renderCoordsSuggestion(field, parsed) {
+    closeDropdowns();
+    const dd = fieldEls(field).dropdown;
+    dd.innerHTML = '';
+    dd.dataset.kind = 'coords';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'dropdown-header';
+    hdr.textContent = 'Coordinates';
+    dd.appendChild(hdr);
+
+    const row = document.createElement('div');
+    row.className = 'dropdown-item';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'dropdown-pick';
+    btn.dataset.placeOption = 'true';
+    const outside = !BKK.isInBkkBox(parsed.coords.lat, parsed.coords.lon);
+    btn.innerHTML =
+      '<span class="dropdown-title-row">' +
+        '<span class="dropdown-main">📍 ' + escapeHtml(parsed.q) +
+          (outside ? ' <span class="outside-tag">outside Bangkok</span>' : '') +
+        '</span>' +
+        '<span class="dropdown-type">Coords</span>' +
+      '</span>' +
+      '<span class="dropdown-sub">Use these coordinates</span>';
+    btn.addEventListener('click', function () {
+      setPlace(field, { name: parsed.q, lat: parsed.coords.lat, lon: parsed.coords.lon }, { replan: true });
+    });
+    row.appendChild(btn);
+    dd.appendChild(row);
+    finalizeListbox(field);
+  }
+
+  function renderPhotonResults(field, items, query, isStation) {
+    closeDropdowns();
+    const dd = fieldEls(field).dropdown;
+    dd.innerHTML = '';
+    dd.dataset.kind = 'photon';
+
+    const hdr = document.createElement('div');
+    hdr.className = 'dropdown-header';
+    hdr.textContent = isStation ? 'Rail stations' : 'Suggestions';
+    dd.appendChild(hdr);
+
+    if (!Array.isArray(items) || items.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'dropdown-empty';
+      empty.textContent = 'No quick matches — press Enter or 🔍 for full search.';
+      dd.appendChild(empty);
+      dd.appendChild(makeThailandActionRow(field, query));
+      finalizeListbox(field);
+      return;
+    }
+
+    items.slice(0, 6).forEach(function (item) {
+      const row = document.createElement('div');
+      row.className = 'dropdown-item';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dropdown-pick';
+      btn.dataset.placeOption = 'true';
+      btn.innerHTML =
+        '<span class="dropdown-title-row">' +
+          '<span class="dropdown-main">' + escapeHtml(item.icon + ' ' + item.name) +
+            (item.outside ? ' <span class="outside-tag">outside Bangkok</span>' : '') +
+          '</span>' +
+          '<span class="dropdown-type">' + escapeHtml(item.typeLabel) + '</span>' +
+        '</span>' +
+        '<span class="dropdown-sub">' + escapeHtml(item.sub) + '</span>';
+      btn.addEventListener('click', function () {
+        setPlace(field, { name: item.name, lat: item.lat, lon: item.lon }, { replan: true });
+      });
+      row.appendChild(btn);
+      dd.appendChild(row);
+    });
+
+    dd.appendChild(makeThailandActionRow(field, query));
+    finalizeListbox(field);
+  }
+
+  async function runPhotonSearch(field, parsed) {
+    const fs = fieldSearch[field];
+    fs.timer = null;
+    const seq = ++searchSeq[field];
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    fs.controller = ac;
+    fs.lastPhotonAt = Date.now();
+    const fetchOpts = ac
+      ? { signal: ac.signal, headers: { Accept: 'application/json' } }
+      : { headers: { Accept: 'application/json' } };
+    // A hung typeahead request just shows no suggestions (Enter still searches Nominatim)
+    const abortTimer = ac ? window.setTimeout(function () { ac.abort(); }, NOMINATIM_TIMEOUT_MS) : null;
+    fs.abortTimer = abortTimer;
+
+    try {
+      const res = await fetch(BKK.photonUrl(parsed.q, { station: parsed.kind === 'station' }), fetchOpts);
+      if (searchSeq[field] !== seq || (ac && ac.signal.aborted)) return;
+      if (!res.ok) return;
+      let data = await res.json();
+      if (searchSeq[field] !== seq || (ac && ac.signal.aborted)) return;
+      let features = data && Array.isArray(data.features) ? data.features : [];
+      let usedStationFilter = parsed.kind === 'station';
+
+      // If a station-filtered query returns 0, retry once without the filter
+      if (parsed.kind === 'station' && features.length === 0) {
+        const res2 = await fetch(BKK.photonUrl(parsed.q, { station: false }), fetchOpts);
+        if (searchSeq[field] !== seq || (ac && ac.signal.aborted)) return;
+        if (res2.ok) {
+          data = await res2.json();
+          if (searchSeq[field] !== seq || (ac && ac.signal.aborted)) return;
+          features = data && Array.isArray(data.features) ? data.features : [];
+          usedStationFilter = false;
+        }
+      }
+
+      const items = BKK.dedupePlaces(features.map(BKK.formatPhotonFeature).filter(Boolean)).slice(0, 6);
+      renderPhotonResults(field, items, parsed.q, usedStationFilter);
+    } catch (_) {
+      // Aborted or network issue during typeahead: stay quiet; Enter falls back to Nominatim
+    } finally {
+      if (abortTimer != null) window.clearTimeout(abortTimer);
+      if (fs.abortTimer === abortTimer) fs.abortTimer = null;
+      if (fs.controller === ac) fs.controller = null;
+    }
+  }
+
+  function schedulePhotonSearch(field) {
+    cancelPendingSearch(field);
+    const f = fieldEls(field);
+    const raw = f.input.value;
+    if (!raw.trim()) {
+      setFieldMsg(field, '');
+      openQuickPick(field);
+      return;
+    }
+
+    const parsed = BKK.parseQuery(raw);
+    if (parsed.kind === 'empty') {
+      closeDropdowns();
+      setFieldMsg(field, '');
+      return;
+    }
+    if (parsed.kind === 'coords') {
+      setFieldMsg(field, '');
+      renderCoordsSuggestion(field, parsed);
+      return;
+    }
+    if (parsed.q.length < 2) {
+      closeDropdowns();
+      setFieldMsg(field, '');
+      return;
+    }
+
+    const fs = fieldSearch[field];
+    const since = Date.now() - fs.lastPhotonAt;
+    const waitMs = Math.max(PHOTON_DEBOUNCE_MS, PHOTON_DEBOUNCE_MS - since);
+    fs.timer = window.setTimeout(function () {
+      runPhotonSearch(field, parsed);
+    }, waitMs);
+  }
+
+  function openQuickPick(field) {
+    closeDropdowns();
+    const dd = fieldEls(field).dropdown;
+    dd.innerHTML = '';
+    dd.dataset.kind = 'quick';
+
+    const savedPlaces = getAllSavedPlaces();
+    const savedHdr = document.createElement('div');
+    savedHdr.className = 'dropdown-header';
+    savedHdr.textContent = 'Saved places';
+    dd.appendChild(savedHdr);
+
+    savedPlaces.forEach(function (p) {
+      const row = document.createElement('div');
+      row.className = 'dropdown-item';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dropdown-pick';
+      btn.dataset.placeOption = 'true';
+      btn.innerHTML =
+        '<span class="dropdown-main">⭐ ' + escapeHtml(p.name) + '</span>' +
+        '<span class="dropdown-sub">' + p.lat.toFixed(4) + ', ' + p.lon.toFixed(4) + '</span>';
+      btn.addEventListener('click', function () {
+        setPlace(field, { name: p.name, lat: p.lat, lon: p.lon, preset: Boolean(p.preset) }, { replan: true });
+      });
+      row.appendChild(btn);
+      dd.appendChild(row);
+    });
+
+    const recent = loadRecentPlaces();
+    if (recent.length > 0) {
+      const recHdr = document.createElement('div');
+      recHdr.className = 'dropdown-header';
+      recHdr.textContent = 'Recent';
+      dd.appendChild(recHdr);
+
+      recent.forEach(function (p) {
+        const row = document.createElement('div');
+        row.className = 'dropdown-item';
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'dropdown-pick';
+        btn.dataset.placeOption = 'true';
+        btn.innerHTML =
+          '<span class="dropdown-main">🕒 ' + escapeHtml(p.name) + '</span>' +
+          '<span class="dropdown-sub">' + p.lat.toFixed(4) + ', ' + p.lon.toFixed(4) + '</span>';
+        btn.addEventListener('click', function () {
+          setPlace(field, { name: p.name, lat: p.lat, lon: p.lon }, { replan: true });
+        });
+        row.appendChild(btn);
+        dd.appendChild(row);
+      });
+    }
+
+    finalizeListbox(field);
+  }
+
+  function submitSearchField(field) {
+    const f = fieldEls(field);
+    const dd = f.dropdown;
+    const fs = fieldSearch[field];
+    const isOpen = !dd.classList.contains('hidden');
+
+    if (isOpen) {
+      const options = getDropdownOptions(field);
+      if (fs.activeIndex >= 0 && options[fs.activeIndex]) {
+        options[fs.activeIndex].click();
+        return;
+      }
+      if (dd.dataset.kind === 'photon' || dd.dataset.kind === 'coords' || dd.dataset.kind === 'search') {
+        const firstPlace = options.find(function (o) { return o.dataset.placeOption === 'true'; });
+        if (firstPlace) {
+          firstPlace.click();
+          return;
+        }
+      }
+    }
+
+    cancelPendingSearch(field);
+    const parsed = BKK.parseQuery(f.input.value);
+    if (parsed.kind === 'coords') {
+      setPlace(field, { name: parsed.q, lat: parsed.coords.lat, lon: parsed.coords.lon }, { replan: true });
+      return;
+    }
+    if (parsed.kind === 'empty') {
+      setFieldMsg(field, 'Type a place or road name to search, or pick ⭐ / 📍.');
+      return;
+    }
+    searchNominatim(field, parsed.q);
+  }
 
   function throttledNominatimFetch(url) {
     const task = nominatimQueue.then(async function () {
       const now = Date.now();
       const waitMs = Math.max(0, 1100 - (now - state.lastNominatimAt));
       if (waitMs > 0) {
-        await new Promise((r) => setTimeout(r, waitMs));
+        await new Promise((r) => window.setTimeout(r, waitMs));
       }
       state.lastNominatimAt = Date.now();
       return fetchJson(url, NOMINATIM_TIMEOUT_MS, { headers: { Accept: 'application/json' } });
@@ -655,9 +1054,10 @@
     return 'Search failed. Check connection or pick on map.';
   }
 
-  async function searchNominatim(field) {
+  async function searchNominatim(field, overrideQuery) {
     const f = fieldEls(field);
-    const query = f.input.value.trim();
+    const parsed = BKK.parseQuery(overrideQuery != null ? overrideQuery : f.input.value);
+    const query = parsed.q;
     if (!query) {
       setFieldMsg(field, 'Type a place or road name to search, or pick ⭐ / 📍.');
       return;
@@ -687,7 +1087,9 @@
   }
 
   async function searchNominatimThailand(field, query) {
-    const q = String(query != null ? query : fieldEls(field).input.value).trim();
+    const raw = query != null ? query : fieldEls(field).input.value;
+    const parsed = BKK.parseQuery(raw);
+    const q = parsed.q || String(raw).trim();
     if (!q) return;
 
     const seq = ++searchSeq[field];
@@ -722,7 +1124,7 @@
       empty.className = 'dropdown-empty';
       empty.textContent = 'Nothing found. Try a road name or pick on map.';
       dd.appendChild(empty);
-      dd.classList.remove('hidden');
+      finalizeListbox(field);
       return;
     }
 
@@ -735,6 +1137,7 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'dropdown-pick';
+      btn.dataset.placeOption = 'true';
       const shortName = item.name || item.display_name.split(',')[0];
       btn.innerHTML =
         '<span>' + escapeHtml(shortName) +
@@ -757,23 +1160,10 @@
     });
 
     if (!isThailandWide) {
-      const moreRow = document.createElement('div');
-      moreRow.className = 'dropdown-item dropdown-action';
-      const moreBtn = document.createElement('button');
-      moreBtn.type = 'button';
-      moreBtn.className = 'dropdown-pick dropdown-th-btn';
-      moreBtn.textContent = 'Not here? Search all of Thailand';
-      moreBtn.addEventListener('click', function (ev) {
-        ev.stopPropagation();
-        moreBtn.disabled = true;
-        moreBtn.textContent = 'Searching all of Thailand…';
-        searchNominatimThailand(field, query);
-      });
-      moreRow.appendChild(moreBtn);
-      dd.appendChild(moreRow);
+      dd.appendChild(makeThailandActionRow(field, query));
     }
 
-    dd.classList.remove('hidden');
+    finalizeListbox(field);
   }
 
   function toggleSavedMenu(field) {
@@ -796,6 +1186,7 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'dropdown-pick';
+      btn.dataset.placeOption = 'true';
       btn.innerHTML =
         '<span>' + escapeHtml(p.name) + '</span>' +
         '<span class="dropdown-sub">' + p.lat.toFixed(4) + ', ' + p.lon.toFixed(4) + '</span>';
@@ -825,6 +1216,7 @@
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'dropdown-pick';
+        btn.dataset.placeOption = 'true';
         btn.innerHTML =
           '<span>' + escapeHtml(p.name) + '</span>' +
           '<span class="dropdown-sub">' + p.lat.toFixed(4) + ', ' + p.lon.toFixed(4) + '</span>';
@@ -855,7 +1247,7 @@
       });
     }
 
-    dd.classList.remove('hidden');
+    finalizeListbox(field);
     fieldEls(field).savedBtn.setAttribute('aria-expanded', 'true');
   }
 
@@ -995,7 +1387,7 @@
     const lat = parseFloat(inc.latitude);
     const lon = parseFloat(inc.longitude);
     if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
-    if (window.innerWidth < 960) {
+    if (window.innerWidth < MOBILE_BREAKPOINT_PX) {
       document.getElementById('map').scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
     map.setView([lat, lon], Math.max(map.getZoom ? map.getZoom() : 15, 15));
@@ -1098,6 +1490,7 @@
     const key = routeCacheKey(state.from, state.to);
     if (state.routeCache.has(key)) {
       state.hasPlanned = true;
+      recordRecentTrip(state.from, state.to);
       recomputeFromCache(true);
       return;
     }
@@ -1138,6 +1531,7 @@
       const isFirstPlan = !state.hasPlanned;
       state.hasPlanned = true;
       saveLastTrip();
+      recordRecentTrip(state.from, state.to);
       recomputeFromCache(true);
       revealAnswerOnPhone(isFirstPlan && !quietPlan);
     } catch (err) {
@@ -1162,7 +1556,7 @@
 
   // Phones show the form above the results: after the first plan, bring the answer into view
   function revealAnswerOnPhone(isFirstPlan) {
-    if (!isFirstPlan || window.innerWidth >= 960) return;
+    if (!isFirstPlan || window.innerWidth >= MOBILE_BREAKPOINT_PX) return;
     if (els.answerSection.scrollIntoView) {
       els.answerSection.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
@@ -1347,14 +1741,26 @@
     return n + ' real trip' + (n === 1 ? '' : 's');
   }
 
-  // Google Maps link, "Adjusted from N real trips" note + Reset, and the "Log actual trip time" control
+  // Google Maps + Waze navigation links, "Adjusted from N real trips" note + Reset, and "Log actual trip time"
   function renderAnswerExtras(rec) {
-    const url = BKK.googleMapsDirUrl(state.from, state.to);
-    if (url) {
-      els.answerGmaps.href = url;
+    const gmapsUrl = BKK.googleMapsDirUrl(state.from, state.to);
+    const wazeLink = BKK.wazeUrl(state.to);
+    if (gmapsUrl) {
+      els.answerGmaps.href = gmapsUrl;
       els.answerGmaps.classList.remove('hidden');
     } else {
       els.answerGmaps.classList.add('hidden');
+    }
+    if (els.answerWaze) {
+      if (wazeLink) {
+        els.answerWaze.href = wazeLink;
+        els.answerWaze.classList.remove('hidden');
+      } else {
+        els.answerWaze.classList.add('hidden');
+      }
+    }
+    if (els.answerNav) {
+      els.answerNav.classList.toggle('hidden', !gmapsUrl && !wazeLink);
     }
 
     // Calibration scales the Bangkok (iTIC) part, so it needs a successful iTIC estimate
@@ -1822,6 +2228,7 @@
       for (let i = 1; i < allBounds.length; i++) {
         combined.extend(allBounds[i]);
       }
+      map.invalidateSize();
       map.fitBounds(combined, { padding: [36, 36] });
     }
   }
@@ -1948,9 +2355,9 @@
         );
 
         if (isBest) {
-          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--band-light-bar)">Best</text>');
+          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--chart-best-text)">Best</text>');
         } else if (isWorst) {
-          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--band-severe-bar)">Worst</text>');
+          parts.push('<text x="' + cx.toFixed(1) + '" y="' + Math.max(12, y - 6).toFixed(1) + '" text-anchor="middle" font-size="11" font-weight="700" fill="var(--chart-worst-text)">Worst</text>');
         }
       } else {
         parts.push('<text x="' + cx.toFixed(1) + '" y="' + (padT + plotH - 4).toFixed(1) + '" text-anchor="middle" font-size="12" fill="var(--text-muted)">—</text>');
@@ -2188,15 +2595,59 @@
       planDrive();
     });
 
-    // Search on Enter inside From/To inputs (never on keystroke)
+    // Typeahead search, empty-focus quick pick, and ARIA listbox keyboard navigation
     ['from', 'to'].forEach(function (field) {
       const f = fieldEls(field);
-      f.input.addEventListener('keydown', function (ev) {
-        if (ev.key === 'Enter') {
-          ev.preventDefault();
-          searchNominatim(field);
+      const fs = fieldSearch[field];
+
+      f.input.addEventListener('focus', function () {
+        if (!f.input.value.trim()) {
+          openQuickPick(field);
         }
       });
+
+      f.input.addEventListener('keydown', function (ev) {
+        if (ev.isComposing) return;
+        const ddOpen = !f.dropdown.classList.contains('hidden');
+
+        if (ev.key === 'ArrowDown') {
+          ev.preventDefault();
+          if (!ddOpen && !f.input.value.trim()) {
+            openQuickPick(field);
+          }
+          const options = getDropdownOptions(field);
+          if (options.length > 0 && !f.dropdown.classList.contains('hidden')) {
+            const next = fs.activeIndex < options.length - 1 ? fs.activeIndex + 1 : 0;
+            setActiveOption(field, next);
+          }
+          return;
+        }
+
+        if (ev.key === 'ArrowUp') {
+          if (!ddOpen) return;
+          const options = getDropdownOptions(field);
+          if (options.length > 0) {
+            ev.preventDefault();
+            const prev = fs.activeIndex > 0 ? fs.activeIndex - 1 : options.length - 1;
+            setActiveOption(field, prev);
+          }
+          return;
+        }
+
+        if (ev.key === 'Escape') {
+          if (ddOpen) {
+            ev.preventDefault();
+            closeDropdowns();
+          }
+          return;
+        }
+
+        if (ev.key === 'Enter') {
+          ev.preventDefault();
+          submitSearchField(field);
+        }
+      });
+
       f.input.addEventListener('input', function () {
         // User edited text manually -> clear bound coords (and the map pin) until they select a result
         if (state[field] && f.input.value !== state[field].name) {
@@ -2205,11 +2656,25 @@
           updateSaveBar(field);
           updateEndpointMarker(field);
         }
+        schedulePhotonSearch(field);
       });
     });
 
-    els.fromSearchBtn.addEventListener('click', function () { searchNominatim('from'); });
-    els.toSearchBtn.addEventListener('click', function () { searchNominatim('to'); });
+    els.fromSearchBtn.addEventListener('click', function () { submitSearchField('from'); });
+    els.toSearchBtn.addEventListener('click', function () { submitSearchField('to'); });
+
+    if (els.mapExpandBtn) {
+      els.mapExpandBtn.addEventListener('click', function () {
+        setMapExpanded(!els.mapPane.classList.contains('is-expanded'));
+      });
+    }
+
+    if (typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', function () {
+        placeMapForViewport();
+        if (map) map.invalidateSize();
+      });
+    }
 
     els.fromSavedBtn.addEventListener('click', function () { toggleSavedMenu('from'); });
     els.toSavedBtn.addEventListener('click', function () { toggleSavedMenu('to'); });
@@ -2384,7 +2849,9 @@
   renderHeatmap();
   wireEvents();
   wireWakeUps();
+  placeMapForViewport();
   initMap();
+  if (map) map.invalidateSize();
   fetchIncidents();
   restoreLastTrip();
   window.setInterval(fetchIncidents, 5 * 60 * 1000);
